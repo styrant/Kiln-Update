@@ -1,0 +1,17 @@
+# build output
+build/
+build-*/
+cmake-build-*/
+out/
+dist/
+
+# python
+__pycache__/
+*.pyc
+*.so
+
+# editors / OS
+.DS_Store
+.vscode/
+.idea/
+*.swp

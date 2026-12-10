@@ -1,0 +1,69 @@
+# Builds Kiln for macOS (universal AU + VST3) and Windows (VST3 zip + installer).
+# Push a version tag (git tag v1.0.0 && git push origin v1.0.0) to publish a Release with the downloads.
+# You can also run it by hand from the Actions tab to just build and check.
+name: Build and release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DKILN_UNIVERSAL=ON
+      - name: Build
+        run: cmake --build build --config Release --target Kiln_AU Kiln_VST3 -j 4
+      - name: Package
+        run: |
+          mkdir -p dist
+          codesign --force --deep --sign - build/Kiln_artefacts/Release/AU/Kiln.component build/Kiln_artefacts/Release/VST3/Kiln.vst3
+          ditto -c -k --keepParent build/Kiln_artefacts/Release/AU/Kiln.component dist/Kiln-macOS-AU.zip
+          ditto -c -k --keepParent build/Kiln_artefacts/Release/VST3/Kiln.vst3 dist/Kiln-macOS-VST3.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kiln-macos
+          path: dist/*
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+      - name: Build and make installer
+        shell: pwsh
+        run: |
+          $version = "$env:GITHUB_REF_NAME" -replace '^v', ''
+          if ($version -notmatch '^[0-9]+(\.[0-9]+)*$') { $version = "" }   # manual runs: use the CMake version
+          if ($version) { ./packaging/windows/build_installer.ps1 -Version $version } else { ./packaging/windows/build_installer.ps1 }
+      - name: Package
+        shell: pwsh
+        run: |
+          Compress-Archive -Path build/Kiln_artefacts/Release/VST3/Kiln.vst3 -DestinationPath dist/Kiln-Windows-VST3.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kiln-windows
+          path: dist/*
+
+  release:
+    needs: [macos, windows]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "Kiln $GITHUB_REF_NAME" --generate-notes
