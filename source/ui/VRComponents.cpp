@@ -8,6 +8,7 @@ using juce::Colour;
 using juce::Graphics;
 using juce::Point;
 using juce::Rectangle;
+using juce::Path;
 constexpr float kPiF = juce::MathConstants<float>::pi;
 constexpr float kTwoPiF = juce::MathConstants<float>::twoPi;
 
@@ -247,10 +248,10 @@ void Knob::paint (Graphics& g)
 {
     auto r = getLocalBounds().toFloat();
     if (title.isNotEmpty())
-        text (g, title, r.removeFromTop (18.0f), fonts->label (10.5f, 0.16f), col::hair (0.62f));
+        text (g, title, r.removeFromTop (18.0f), fonts->label (10.5f, 0.16f), col::hair (0.70f));
     if (! isBig)
-        text (g, slider.getTextFromValue (slider.getValue()), r.removeFromBottom (20.0f), fonts->mono (12.0f),
-              col::bone.withAlpha (0.92f));
+        depth::readout (g, Rectangle<float> (juce::jmin (r.getWidth() - 8.0f, 72.0f), 17.0f).withCentre ({ r.getCentreX(), r.getBottom() - 9.0f }),
+                        slider.getTextFromValue (slider.getValue()), fonts->mono (11.0f));
 }
 
 // ───────────────────────────── Toggle ─────────────────────────────
@@ -297,8 +298,63 @@ void RippleField::paint (Graphics& g)
     const float drive = (float) driveSlider.valueToProportionOfLength (driveSlider.getValue());
     const bool slam = proc.apvts.getRawParameterValue (ids::slam)->load() > 0.5f;
     const float d = juce::jlimit (0.0f, 1.0f, drive + (slam ? 0.3f : 0.0f));
-    const auto c = knobCentre;
 
+    if (featherTop <= 0.0f && featherSides <= 0.0f) { drawRings (g, d); }
+    else
+    {
+        // draw at the screen's pixel density, then fade every pixel by its distance to the edges
+        const float sc = juce::jlimit (1.0f, 3.0f, g.getInternalContext().getPhysicalPixelScaleFactor());
+        const int w = juce::jmax (1, juce::roundToInt ((float) getWidth() * sc)), h = juce::jmax (1, juce::roundToInt ((float) getHeight() * sc));
+        if (! rings.isValid() || rings.getWidth() != w || rings.getHeight() != h)
+            rings = juce::Image (juce::Image::ARGB, w, h, true);
+        if (maskW != w || maskH != h || maskTop != featherTop || maskSides != featherSides)
+        {
+            maskW = w; maskH = h; maskTop = featherTop; maskSides = featherSides;
+            mask.assign ((size_t) (w * h), 1.0f);
+            auto ramp = [] (float dist, float len)
+            {
+                if (len <= 0.0f) return 1.0f;
+                const float t = juce::jlimit (0.0f, 1.0f, dist / len);
+                return t * t * (3.0f - 2.0f * t);
+            };
+            for (int y = 0; y < h; ++y)
+                for (int x = 0; x < w; ++x)
+                {
+                    const float px = ((float) x + 0.5f) / sc, py = ((float) y + 0.5f) / sc;
+                    const float a = ramp (px, featherSides) * ramp ((float) getWidth() - px, featherSides)
+                                  * ramp ((float) getHeight() - py, featherSides) * ramp (py, featherTop);
+                    mask[(size_t) (y * w + x)] = a;
+                }
+        }
+        rings.clear (rings.getBounds());
+        {
+            juce::Graphics ig (rings);
+            ig.addTransform (juce::AffineTransform::scale (sc));
+            drawRings (ig, d);
+        }
+        {
+            juce::Image::BitmapData bd (rings, juce::Image::BitmapData::readWrite);
+            for (int y = 0; y < h; ++y)
+            {
+                auto* row = bd.getLinePointer (y);
+                const float* m = mask.data() + (size_t) (y * w);
+                for (int x = 0; x < w; ++x)
+                    if (m[x] < 1.0f)
+                        reinterpret_cast<juce::PixelARGB*> (row + x * bd.pixelStride)->multiplyAlpha (m[x]);
+            }
+        }
+        g.drawImage (rings, getLocalBounds().toFloat());
+    }
+
+    // the sun the drive knob sits on (never faded)
+    const float sunR = knobRadius + 4.0f + 10.0f * d + 4.0f * heat;
+    g.setColour (col::honey);
+    g.fillEllipse (Rectangle<float> (sunR * 2.0f, sunR * 2.0f).withCentre (knobCentre));
+}
+
+void RippleField::drawRings (Graphics& g, float d)
+{
+    const auto c = knobCentre;
     // warm at the centre, cooling outward; heat pushes the warm colours further out
     const Colour ramp[] = { col::honey, col::amber, col::claret, col::oxblood, col::teal };
     auto rampAt = [&] (float t)
@@ -336,25 +392,6 @@ void RippleField::paint (Graphics& g)
         g.strokePath (ring, juce::PathStrokeType (width));
     }
 
-    // dissolve the rings into the background at the edges (the sun stays clear of them)
-    const auto b = getLocalBounds().toFloat();
-    auto fade = [&] (Rectangle<float> r, Point<float> solid, Point<float> clear)
-    {
-        g.setGradientFill (juce::ColourGradient (col::ink, solid, col::ink.withAlpha (0.0f), clear, false));
-        g.fillRect (r);
-    };
-    if (featherSides > 0.0f)
-    {
-        fade (b.withWidth (featherSides), { b.getX(), 0.0f }, { b.getX() + featherSides, 0.0f });
-        fade (b.withLeft (b.getRight() - featherSides), { b.getRight(), 0.0f }, { b.getRight() - featherSides, 0.0f });
-        fade (b.withTop (b.getBottom() - featherSides), { 0.0f, b.getBottom() }, { 0.0f, b.getBottom() - featherSides });
-    }
-    if (featherTop > 0.0f)
-        fade (b.withHeight (featherTop), { 0.0f, b.getY() }, { 0.0f, b.getY() + featherTop });
-
-    // the sun the drive knob sits on
-    g.setColour (col::honey);
-    g.fillEllipse (Rectangle<float> (sunR * 2.0f, sunR * 2.0f).withCentre (c));
 }
 
 // ───────────────────────────── Shape display ─────────────────────────────
@@ -502,7 +539,11 @@ juce::RangedAudioParameter* ShapeDisplay::paramFor (int h) const
 
 void ShapeDisplay::paint (Graphics& g)
 {
-    g.fillAll (col::teal);
+    // a teal screen behind glass, slightly brighter in the middle like a lit panel
+    const auto bounds = getLocalBounds().toFloat();
+    g.setGradientFill (juce::ColourGradient (col::teal.brighter (0.18f), bounds.getCentreX(), bounds.getCentreY(),
+                                             col::teal.darker (0.45f), bounds.getRight(), bounds.getBottom(), true));
+    g.fillRect (bounds);
     const auto p = plot();
 
     // grid
@@ -560,8 +601,8 @@ void ShapeDisplay::paint (Graphics& g)
         }
         g.setColour (col::hair (active ? 0.45f : 0.22f));
         g.drawVerticalLine (juce::roundToInt (hp.x), lbl.getBottom() + 1.0f, hp.y - rad - 1.0f);
-        g.setColour (col::teal);
-        g.fillRect (lbl);
+        g.setColour (col::teal.darker (0.15f));
+        g.fillRoundedRectangle (lbl, 2.0f);
         g.setColour (col::bone.withAlpha (active ? 0.95f : 0.66f));
         g.setFont (fonts->body (10.0f));
         g.drawText (label, lbl, juce::Justification::centred, false);
@@ -573,6 +614,7 @@ void ShapeDisplay::paint (Graphics& g)
         if (h == toneH) g.drawRect (box, active ? 2.2f : 1.6f);
         else g.drawEllipse (box, active ? 2.2f : 1.6f);
     }
+    depth::glass (g, bounds, 3.0f);
 }
 
 void ShapeDisplay::mouseMove (const juce::MouseEvent& e)
@@ -748,7 +790,10 @@ void CircuitScope::recompute (const kiln::Params& q)
 
 void CircuitScope::paint (Graphics& g)
 {
-    g.fillAll (col::moss);
+    const auto bounds = getLocalBounds().toFloat();
+    g.setGradientFill (juce::ColourGradient (col::moss.brighter (0.2f), bounds.getCentreX(), bounds.getCentreY(),
+                                             col::moss.darker (0.5f), bounds.getRight(), bounds.getBottom(), true));
+    g.fillRect (bounds);
     auto r = getLocalBounds().toFloat().reduced (12.0f, 10.0f);
     auto caption = r.removeFromBottom (14.0f);
     auto bars = r.removeFromRight (92.0f);
@@ -770,7 +815,9 @@ void CircuitScope::paint (Graphics& g)
     }
     g.setColour (col::bone.withAlpha (0.32f));
     g.strokePath (ref, juce::PathStrokeType (1.2f));
-    g.setColour (col::honey);
+    g.setColour (col::honey.withAlpha (0.18f));
+    g.strokePath (out, juce::PathStrokeType (6.0f));
+    g.setColour (col::honey.brighter (0.15f));
     g.strokePath (out, juce::PathStrokeType (2.0f));
 
     // harmonic stack, 2nd to 7th
@@ -795,6 +842,67 @@ void CircuitScope::paint (Graphics& g)
     const auto thdText = thd < 0.1f ? juce::String (thd * 100.0f, 1) : juce::String (juce::roundToInt (thd * 100.0f));
     text (g, "thd " + thdText + "%", caption, fonts->mono (10.5f),
           col::bone.withAlpha (0.9f), juce::Justification::centredRight);
+    depth::glass (g, bounds, 3.0f);
+}
+
+// ───────────────────────────── Needle meter ─────────────────────────────
+NeedleMeter::NeedleMeter (KilnAudioProcessor& p) : proc (p)
+{
+    setTooltip ("Heat: how far past its clip rail the circuit is being driven. Past 0 it saturates.");
+    startTimerHz (30);
+}
+
+void NeedleMeter::timerCallback()
+{
+    const float target = juce::jlimit (-24.0f, 24.0f, proc.getHeatDb());
+    needleDb += (target - needleDb) * 0.16f;
+    repaint();
+}
+
+void NeedleMeter::paint (Graphics& g)
+{
+    auto face = getLocalBounds().toFloat();
+    // aged paper face, lit from above, with the lamp behind it warming the middle
+    g.setGradientFill (juce::ColourGradient (col::bone.brighter (0.05f), face.getCentreX(), face.getY() + face.getHeight() * 0.35f,
+                                             col::bone.darker (0.28f).withRotatedHue (-0.01f), face.getRight(), face.getBottom(), true));
+    g.fillRect (face);
+
+    g.saveState();
+    g.reduceClipRegion (face.toNearestInt());
+    const Point<float> pivot (face.getCentreX(), face.getBottom() + face.getHeight() * 0.32f);
+    const float R = face.getHeight() * 1.02f;
+    auto angleFor = [] (float db) { return -0.84f + (juce::jlimit (-20.0f, 20.0f, db) + 20.0f) / 40.0f * 1.68f; };
+    auto polar = [&] (float rad, float a) { return Point<float> (pivot.x + rad * std::sin (a), pivot.y - rad * std::cos (a)); };
+
+    juce::Path scale, hot;
+    scale.addCentredArc (pivot.x, pivot.y, R, R, 0.0f, angleFor (-20.0f), angleFor (0.0f), true);
+    hot.addCentredArc (pivot.x, pivot.y, R, R, 0.0f, angleFor (0.0f), angleFor (20.0f), true);
+    g.setColour (col::ink.withAlpha (0.7f));
+    g.strokePath (scale, juce::PathStrokeType (1.0f));
+    g.setColour (col::oxblood);
+    g.strokePath (hot, juce::PathStrokeType (4.0f));
+
+    for (int db = -20; db <= 20; db += 5)
+    {
+        const float a = angleFor ((float) db);
+        const bool major = db % 10 == 0;
+        g.setColour (db > 0 ? col::oxblood : col::ink.withAlpha (0.8f));
+        g.drawLine ({ polar (R + 1.0f, a), polar (R + (major ? 8.0f : 5.0f), a) }, 1.0f);
+        if (major)
+            text (g, (db > 0 ? "+" : "") + juce::String (db), Rectangle<float> (26.0f, 11.0f).withCentre (polar (R + 16.0f, a)),
+                  fonts->mono (8.5f), db > 0 ? col::oxblood : col::ink.withAlpha (0.85f));
+    }
+    text (g, "HEAT", Rectangle<float> (face.getWidth(), 14.0f).withPosition (face.getX(), face.getBottom() - 18.0f),
+          fonts->label (9.5f, 0.2f), col::ink.withAlpha (0.8f));
+
+    // needle with its shadow on the face, then the pivot cover and the glass
+    const auto tip = polar (R + 10.0f, angleFor (needleDb));
+    g.setColour (juce::Colours::black.withAlpha (0.18f));
+    g.drawLine ({ pivot.translated (2.5f, 3.0f), tip.translated (2.5f, 3.0f) }, 1.6f);
+    g.setColour (col::ink);
+    g.drawLine ({ pivot, tip }, 1.4f);
+    g.restoreState();
+    depth::glass (g, face, 2.0f);
 }
 
 // ───────────────────────────── Circuit selector ─────────────────────────────
@@ -860,21 +968,25 @@ void CircuitSelector::paint (Graphics& g)
 {
     for (int i = 0; i < kiln::kNumStyles; ++i)
     {
-        auto r = tile (i).reduced (0.5f);
         const bool sel = i == current, hov = i == hover;
-        if (sel) { g.setColour (col::oxblood); g.fillRect (r); }
-        else if (hov) { g.setColour (col::ink2); g.fillRect (r); }
-        g.setColour (sel ? col::oxblood.brighter (0.35f) : (hov ? col::oxblood.brighter (0.6f) : col::hair (0.18f)));
-        g.drawRect (r, 1.0f);
+        // a row of piano-style selector keys: the chosen one is latched down, its lamp lit
+        const auto r = tile (i).reduced (1.0f, 0.0f).withTrimmedBottom (2.0f);
+        const auto face = depth::key (g, r, sel ? col::oxblood : depth::mat::bakelite.brighter (hov ? 0.30f : 0.16f), sel, 8.0f, 5.0f);
 
-        const float gs = r.getHeight() - 30.0f;
-        auto glyph = Rectangle<float> (gs, gs).withPosition (r.getX() + 10.0f, r.getY() + 20.0f);
-        drawCircuitGlyph (g, i, glyph, sel ? col::honey : col::bone.withAlpha (hov ? 0.85f : 0.6f), 1.4f);
+        text (g, "0" + juce::String (i + 1), Rectangle<float> (30.0f, 12.0f).withPosition (face.getX() + 8.0f, face.getY() + 6.0f),
+              fonts->mono (9.0f), col::bone.withAlpha (sel ? 0.75f : 0.42f), juce::Justification::centredLeft);
+        depth::lamp (g, { face.getRight() - 12.0f, face.getY() + 12.0f }, 3.5f, col::honey, sel ? 1.0f : 0.0f);
+        const float gs = face.getHeight() - 28.0f;
+        auto glyph = Rectangle<float> (gs, gs).withPosition (face.getX() + 10.0f, face.getY() + 19.0f);
+        drawCircuitGlyph (g, i, glyph.translated (0.0f, 1.0f), juce::Colours::black.withAlpha (0.35f), 1.4f);
+        drawCircuitGlyph (g, i, glyph, sel ? col::honey : col::bone.withAlpha (hov ? 0.85f : 0.62f), 1.4f);
 
-        auto words = r.withTrimmedLeft (gs + 18.0f).withTrimmedRight (6.0f);
-        auto name = words.withHeight (26.0f).withY (r.getCentreY() - 20.0f);
-        g.setColour (col::bone.withAlpha (sel ? 1.0f : (hov ? 0.95f : 0.84f)));
+        auto words = face.withTrimmedLeft (gs + 18.0f).withTrimmedRight (6.0f);
+        auto name = words.withHeight (26.0f).withY (face.getCentreY() - 19.0f);
         g.setFont (fonts->display (19.0f));
+        g.setColour (juce::Colours::black.withAlpha (0.35f));
+        g.drawFittedText (kCircuitNames[i], name.translated (0.0f, 1.0f).toNearestInt(), juce::Justification::centredLeft, 1, 0.75f);
+        g.setColour (col::bone.withAlpha (sel ? 1.0f : (hov ? 0.95f : 0.86f)));
         g.drawFittedText (kCircuitNames[i], name.toNearestInt(), juce::Justification::centredLeft, 1, 0.75f);
         text (g, juce::String::fromUTF8 (kCircuitTraits[i]), words.withHeight (14.0f).withY (name.getBottom() + 1.0f), fonts->body (11.0f),
               col::bone.withAlpha (sel ? 0.8f : 0.52f), juce::Justification::centredLeft);
@@ -913,12 +1025,155 @@ void OversamplingSelector::paint (Graphics& g)
     const char* labels[] = { "1x", "2x", "4x", "8x" };
     for (int i = 0; i < 4; ++i)
     {
-        auto c = cell (i);
         const bool sel = i == current;
-        if (sel) { g.setColour (col::honey); g.fillRect (c); }
-        g.setColour (sel ? col::honey : col::hair (0.3f));
-        g.drawRect (c, 1.0f);
-        text (g, labels[i], c, fonts->mono (10.5f), sel ? col::ink : col::hair (0.65f));
+        const auto face = depth::key (g, cell (i), sel ? col::honey.darker (0.05f) : depth::mat::bakelite.brighter (0.16f), sel, 3.5f, 2.5f);
+        text (g, labels[i], face, fonts->mono (10.0f), sel ? col::ink : col::hair (0.7f));
+    }
+}
+
+// ───────────────────────────── Choice row ─────────────────────────────
+ChoiceRow::ChoiceRow (juce::AudioProcessorValueTreeState& state, const juce::String& paramId, const juce::String& l,
+                      juce::StringArray it, float labelWidth, float cellWidth)
+    : label (l), items (std::move (it)), labelW (labelWidth), cellW (cellWidth)
+{
+    attachment = std::make_unique<juce::ParameterAttachment> (*state.getParameter (paramId), [this] (float v)
+    {
+        current = juce::jlimit (0, items.size() - 1, juce::roundToInt (v));
+        repaint();
+    });
+    attachment->sendInitialUpdate();
+}
+
+Rectangle<float> ChoiceRow::cell (int i) const
+{
+    return { labelW + (float) i * (cellW + 4.0f), 1.0f, cellW, (float) getHeight() - 2.0f };
+}
+
+void ChoiceRow::mouseDown (const juce::MouseEvent& e)
+{
+    for (int i = 0; i < items.size(); ++i)
+        if (cell (i).contains (e.position)) { attachment->setValueAsCompleteGesture ((float) i); return; }
+}
+
+void ChoiceRow::paint (Graphics& g)
+{
+    text (g, label, Rectangle<float> (labelW, (float) getHeight()), fonts->label (9.5f, 0.16f), col::hair (0.5f),
+          juce::Justification::centredLeft);
+    for (int i = 0; i < items.size(); ++i)
+    {
+        const bool sel = i == current;
+        const auto face = depth::key (g, cell (i), sel ? col::honey.darker (0.05f) : depth::mat::bakelite.brighter (0.16f), sel, 3.5f, 2.5f);
+        text (g, items[i], face, fonts->mono (10.0f), sel ? col::ink : col::hair (0.7f));
+    }
+}
+
+// ───────────────────────────── Unit tag ─────────────────────────────
+UnitTag::UnitTag (KilnAudioProcessor& p) : proc (p)
+{
+    setTooltip ("This instance's unit. No two boxes are the same: CHARACTER sets how much of this one's quirks you hear. "
+                "Click to swap it for another unit off the shelf.");
+    setMouseCursor (juce::MouseCursor::PointingHandCursor);
+    startTimerHz (6);
+}
+
+void UnitTag::timerCallback()
+{
+    const auto serial = proc.getSerial();
+    const int style = juce::roundToInt (proc.apvts.getRawParameterValue (ids::style)->load());
+    const int mains = juce::roundToInt (proc.apvts.getRawParameterValue (ids::mains)->load());
+    const float ch = proc.apvts.getRawParameterValue (ids::character)->load();
+    if (serial != shownSerial || style != shownStyle || mains != shownMains || std::abs (ch - shownChar) > 0.05f)
+    {
+        shownSerial = serial; shownStyle = style; shownMains = mains; shownChar = ch;
+        repaint();
+    }
+}
+
+void UnitTag::mouseDown (const juce::MouseEvent&)
+{
+    proc.swapUnit();
+    timerCallback();
+}
+
+void UnitTag::paint (Graphics& g)
+{
+    const auto& f = *fonts;
+    const auto all = getLocalBounds().toFloat();
+    const Point<float> nail (10.0f, all.getCentreY() - 14.0f);
+    auto r = all.withTrimmedLeft (30.0f).reduced (4.0f, 6.0f);
+
+    // the card hangs a little askew from a screw in the panel, on a string
+    const float tilt = hover ? -0.006f : -0.014f;
+    const auto eyeC = Point<float> (r.getX() + 16.0f, r.getCentreY()).transformedBy (juce::AffineTransform::rotation (tilt, r.getCentreX(), r.getCentreY()));
+    // string from the screw to the grommet (the card covers its far end)
+    {
+        Path str;
+        str.startNewSubPath (nail);
+        str.quadraticTo ({ (nail.x + eyeC.x) * 0.5f, juce::jmax (nail.y, eyeC.y) + 14.0f }, eyeC);
+        g.setColour (juce::Colours::black.withAlpha (0.35f));
+        g.strokePath (str, juce::PathStrokeType (2.2f), juce::AffineTransform::translation (1.0f, 2.0f));
+        g.setColour (Colour (0xffcbb48a));
+        g.strokePath (str, juce::PathStrokeType (1.4f));
+        depth::screw (g, nail, 4.5f, 0.9f);
+    }
+    Graphics::ScopedSaveState tagState (g);
+    {
+        Path card;
+        card.addRectangle (r);
+        card.applyTransform (juce::AffineTransform::rotation (tilt, r.getCentreX(), r.getCentreY()));
+        depth::shadow (g, card, 7.0f, { 2.0f, 5.0f }, 0.55f);
+    }
+    g.addTransform (juce::AffineTransform::rotation (tilt, r.getCentreX(), r.getCentreY()));
+    // card stock: bone with a little tooth and a darker, handled edge
+    g.setGradientFill (juce::ColourGradient (col::bone.brighter (0.04f), r.getX(), r.getY(), col::bone.darker (0.12f), r.getRight(), r.getBottom(), false));
+    g.fillRect (r);
+    g.setColour (col::ink.withAlpha (hover ? 0.55f : 0.18f));
+    g.drawRect (r, 1.0f);
+    const auto eye = Rectangle<float> (12.0f, 12.0f).withCentre ({ r.getX() + 16.0f, r.getCentreY() });
+    g.setColour (Colour (0xffb08d4f));
+    g.fillEllipse (eye.expanded (3.0f));   // brass grommet
+    g.setColour (col::ink);
+    g.fillEllipse (eye);
+    g.setColour (col::ink.withAlpha (0.25f));
+    g.drawVerticalLine ((int) (r.getX() + 32.0f), r.getY() + 8.0f, r.getBottom() - 8.0f);
+
+    const int style = juce::jlimit (0, kiln::kNumStyles - 1, shownStyle);
+    const float ch = juce::jmax (0.0f, shownChar) * 0.01f;
+    const double mainsHz = shownMains == 1 ? 50.0 : 60.0;
+    auto body = r.withTrimmedLeft (44.0f).reduced (8.0f, 8.0f);
+
+    text (g, "Unit No. " + juce::String ((int) shownSerial).paddedLeft ('0', 4), body.removeFromTop (24.0f), f.display (19.0f),
+          col::ink, juce::Justification::centredLeft);
+    auto sub = body.removeFromTop (14.0f);
+    text (g, juce::String (kiln::kStyleNames[style]) + juce::String::fromUTF8 ("  \xc2\xb7  ") + (ch <= 0.0005f ? juce::String ("pristine") : "character " + juce::String (juce::roundToInt (ch * 100.0f)) + "%"),
+          sub, f.mono (9.5f, 0.06f), col::ink.withAlpha (0.6f), juce::Justification::centredLeft);
+    text (g, hover ? "click to swap unit" : "", sub, f.body (10.5f), col::oxblood, juce::Justification::centredRight);
+    body.removeFromTop (6.0f);
+
+    if (ch <= 0.0005f)
+    {
+        text (g, "the fitted reference: no tolerances, no drift, no hiss. turn up CHARACTER to hear this unit.",
+              body, f.body (11.5f), col::ink.withAlpha (0.7f), juce::Justification::topLeft);
+        return;
+    }
+
+    const auto u = kiln::describeUnit (shownSerial, style, ch, kiln::kStyleTable[style]);
+    auto sgn = [] (double v, int dp) { return (v >= 0 ? "+" : "") + juce::String (v, dp); };
+    const juce::String cells[6][2] = {
+        { "hiss", juce::String (juce::roundToInt (u.hissDbfs)) + " dBfs" },
+        { "hum", juce::String ((int) mainsHz) + " Hz, " + juce::String (juce::roundToInt (u.humDbfs)) + " dBfs" },
+        { "drive L/R", sgn (u.driveDeltaDb, 2) + " dB" },
+        { "bias L/R", sgn (u.biasDeltaPct, 1) + "%" },
+        { "sag", "up to " + juce::String (u.sagPct, 1) + "%" },
+        { "crosstalk", juce::String (juce::roundToInt (u.crosstalkDb)) + " dB" },
+    };
+    const float colW = body.getWidth() / 3.0f, rowH = juce::jmin (16.0f, body.getHeight() / 2.0f);
+    for (int i = 0; i < 6; ++i)
+    {
+        const int cx = i / 2, cy = i % 2;
+        const auto cellR = Rectangle<float> (body.getX() + colW * (float) cx, body.getY() + rowH * (float) cy, colW - 8.0f, rowH);
+        text (g, cells[i][0], cellR, f.body (11.0f), col::ink.withAlpha (0.55f), juce::Justification::centredLeft);
+        text (g, cells[i][1], cellR, f.mono (10.5f), col::ink, juce::Justification::centredRight);
     }
 }
 
@@ -1081,7 +1336,7 @@ GearButton::GearButton (juce::AudioProcessorValueTreeState& state)
     osAttachment->sendInitialUpdate();
     stereoAttachment->sendInitialUpdate();
     setMouseCursor (juce::MouseCursor::PointingHandCursor);
-    setTooltip ("Settings: oversampling and stereo mode.");
+    setTooltip ("Settings: stereo mode, focus and tooltips.");
 }
 
 void GearButton::mouseUp (const juce::MouseEvent& e)
@@ -1211,14 +1466,12 @@ void FocusBar::paint (Graphics& g)
 
 // ───────────────────────────── Settings overlay ─────────────────────────────
 SettingsOverlay::SettingsOverlay (juce::AudioProcessorValueTreeState& state)
-    : oversampling (state),
-      stereo (state, ids::stereo, { "L/R", "M/S" },
+    : stereo (state, ids::stereo, { "L/R", "M/S" },
               "L/R: left and right each through the circuit. M/S: mid (centre) and side (width) each through the circuit. "
               "FOCUS sets how much of each."),
       focus (state),
       tooltips ({ "ON", "OFF" }, "Show these hover descriptions or not. Remembered for every Kiln.")
 {
-    addAndMakeVisible (oversampling);
     addAndMakeVisible (stereo);
     addAndMakeVisible (focus);
     addAndMakeVisible (tooltips);
@@ -1234,10 +1487,9 @@ void SettingsOverlay::setPanel (juce::Rectangle<int> p)
 {
     panel = p;
     const int x = panel.getX() + 14;
-    oversampling.setBounds (x, panel.getY() + 42, 240, 22);
-    stereo.setBounds (x + 104, panel.getY() + 72, 2 * 40 + 4, 22);
-    focus.setBounds (x + 104, panel.getY() + 102, panel.getRight() - 14 - (x + 104), 22);
-    tooltips.setBounds (x + 104, panel.getY() + 132, 2 * 30 + 4, 22);
+    stereo.setBounds (x + 104, panel.getY() + 44, 2 * 40 + 4, 22);
+    focus.setBounds (x + 104, panel.getY() + 74, panel.getRight() - 14 - (x + 104), 22);
+    tooltips.setBounds (x + 104, panel.getY() + 104, 2 * 30 + 4, 22);
 }
 
 void SettingsOverlay::mouseDown (const juce::MouseEvent& e)
@@ -1249,19 +1501,16 @@ void SettingsOverlay::paint (Graphics& g)
 {
     g.fillAll (col::ink.withAlpha (0.45f));                 // dim the rest of the interface
     const auto p = panel.toFloat();
-    g.setColour (col::ink2);
-    g.fillRect (p);
-    g.setColour (col::hair (0.30f));
-    g.drawRect (p, 1.0f);
+    depth::raised (g, p, depth::mat::bakelite, 4.0f, 5.0f, 0.06f);
     text (g, "SETTINGS", Rectangle<float> (p.getX() + 14.0f, p.getY() + 12.0f, 160.0f, 16.0f), fonts->label (10.5f, 0.16f),
           col::hair (0.7f), juce::Justification::centredLeft);
     g.setColour (col::hair (0.14f));
     g.drawHorizontalLine (juce::roundToInt (p.getY() + 34.0f), p.getX() + 14.0f, p.getRight() - 14.0f);
-    text (g, "STEREO", Rectangle<float> (p.getX() + 14.0f, p.getY() + 72.0f, 100.0f, 22.0f), fonts->label (9.5f, 0.16f),
+    text (g, "STEREO", Rectangle<float> (p.getX() + 14.0f, p.getY() + 44.0f, 100.0f, 22.0f), fonts->label (9.5f, 0.16f),
           col::hair (0.5f), juce::Justification::centredLeft);
-    text (g, "FOCUS", Rectangle<float> (p.getX() + 14.0f, p.getY() + 102.0f, 100.0f, 22.0f), fonts->label (9.5f, 0.16f),
+    text (g, "FOCUS", Rectangle<float> (p.getX() + 14.0f, p.getY() + 74.0f, 100.0f, 22.0f), fonts->label (9.5f, 0.16f),
           col::hair (0.5f), juce::Justification::centredLeft);
-    text (g, "TOOLTIPS", Rectangle<float> (p.getX() + 14.0f, p.getY() + 132.0f, 100.0f, 22.0f), fonts->label (9.5f, 0.16f),
+    text (g, "TOOLTIPS", Rectangle<float> (p.getX() + 14.0f, p.getY() + 104.0f, 100.0f, 22.0f), fonts->label (9.5f, 0.16f),
           col::hair (0.5f), juce::Justification::centredLeft);
 }
 

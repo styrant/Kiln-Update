@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <vector>
 
@@ -253,6 +254,149 @@ inline double softSat(double t, double hard) {
     return s4 + (s8 - s4) * std::min(hard - 1.0, 1.0);
 }
 
+// W(e^z), the Lambert W function of an exponential: solves w + ln w = z. Used for the
+// degenerated bipolar transistor, whose current obeys v = Vt ln(i/Is) + Re i exactly.
+inline double lambertWexp(double z) {
+    if (z < -30.0) return std::exp(z);
+    double w = z > 1.0 ? z - std::log(z) : std::log1p(std::exp(z));
+    for (int k = 0; k < 2; ++k) {                                   // Halley: cubic convergence from a close start
+        const double f = w + std::log(w) - z, d1 = 1.0 + 1.0 / w, d2 = -1.0 / (w * w);
+        w -= 2.0 * f * d1 / (2.0 * d1 * d1 - f * d2);
+    }
+    return w;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Character: the imperfections of one physical unit
+// ─────────────────────────────────────────────────────────────────────────────
+// No two pieces of analog gear are the same. Parts are only made to a tolerance, so
+// the two channels of one box differ and its emphasis networks never quite cancel;
+// the operating point wanders as it warms; an unregulated supply sags under load and
+// ripples at twice the mains frequency; and the whole thing hisses and hums.
+// CHARACTER scales all of it from 0 (the fitted reference, bit-identical to before)
+// to 1 (a well-used unit). A serial number seeds the tolerances, so a session always
+// recalls the same unit and two instances are two different boxes.
+
+struct Rng {   // splitmix64 + Box-Muller: deterministic, cheap, good enough for audio noise
+    uint64_t s;
+    double spare = 0.0;
+    bool haveSpare = false;
+    explicit Rng(uint64_t seed = 1) : s(seed) {}
+    uint64_t next() {
+        uint64_t z = (s += 0x9E3779B97F4A7C15ull);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+        return z ^ (z >> 31);
+    }
+    double uniform() { return static_cast<double>(next() >> 11) * (1.0 / 9007199254740992.0); }
+    double gauss() {
+        if (haveSpare) { haveSpare = false; return spare; }
+        const double u1 = std::max(1e-300, uniform()), u2 = uniform();
+        const double r = std::sqrt(-2.0 * std::log(u1));
+        spare = r * std::sin(6.283185307179586 * u2);
+        haveSpare = true;
+        return r * std::cos(6.283185307179586 * u2);
+    }
+};
+
+// One channel's parts, as drawn from the serial number (unit normal deviates, clipped at 2.5 sigma).
+struct Tolerance {
+    double sens = 0, bias = 0, biasAbs = 0, railP = 0, railN = 0, emphPre = 0, emphPost = 0,
+           focusPre = 0, focusPost = 0, xf = 0, clamp = 0, hp = 0, ls = 0, hs = 0, lp = 0, pp = 0, out = 0;
+    double humPhase = 0, hum2 = 0, hum3 = 0, hiss = 0;
+
+    static Tolerance draw(uint32_t serial, int channel) {
+        Rng r(UINT64_C(0xA5A5F00D) ^ (static_cast<uint64_t>(serial) << 8) ^ static_cast<uint64_t>(channel + 1));
+        auto n = [&r] { return clampd(r.gauss(), -2.5, 2.5); };
+        Tolerance t;
+        double* f[] = { &t.sens, &t.bias, &t.biasAbs, &t.railP, &t.railN, &t.emphPre, &t.emphPost, &t.focusPre,
+                        &t.focusPost, &t.xf, &t.clamp, &t.hp, &t.ls, &t.hs, &t.lp, &t.pp, &t.out, &t.hiss };
+        for (double* v : f) *v = n();
+        t.humPhase = r.uniform() * 6.283185307179586;
+        t.hum2 = 0.3 + 0.7 * r.uniform();
+        t.hum3 = 0.3 + 0.7 * r.uniform();
+        return t;
+    }
+};
+
+// How each circuit misbehaves at CHARACTER = 1. Noise and hum are output-referred dBFS
+// (before the Output knob); flicker is the share of 1/f noise; sag scales the supply droop.
+struct Flavour { double hissDb, humDb, flicker, sag; };
+inline constexpr Flavour kFlavour[kNumStyles] = {
+    { -76.0,  -99.0, 0.25, 0.55 },   // TAPE: tape hiss dominates; the de-emphasis darkens it
+    { -92.0, -104.0, 0.35, 0.20 },   // DESK: quiet transistor channel on a regulated supply
+    { -82.0, -100.0, 0.80, 0.35 },   // GERM: germanium is noisy, mostly 1/f
+    { -86.0,  -90.0, 0.50, 1.00 },   // TRIODE: heaters hum, the unregulated B+ sags
+    { -84.0,  -92.0, 0.45, 0.90 },   // PENTODE
+};
+
+// One standard deviation of each spread at CHARACTER = 1.
+constexpr double kTolSensDb = 0.35;     // input sensitivity (drive) per channel
+constexpr double kTolRail = 0.03;       // clip rails / headroom
+constexpr double kTolCorner = 0.05;     // filter corners: 5% capacitors
+constexpr double kTolBiasRel = 0.04;    // operating point, relative
+constexpr double kTolBiasAbs = 0.004;   // operating point, absolute (adds even harmonics to symmetric stages)
+constexpr double kTolClamp = 0.05;      // conduction threshold
+constexpr double kTolPP = 0.08;         // push-pull half imbalance (even harmonics leak through)
+constexpr double kTolOutDb = 0.2;       // output level per channel
+constexpr double kDriftBiasRel = 0.02;  // thermal wander of the operating point
+constexpr double kDriftGainDb = 0.25;   // thermal wander of gain
+constexpr double kDriftTau = 6.0;       // seconds
+constexpr double kSagMax = 0.10;        // supply droop at full load (x flavour)
+constexpr double kRipple = 0.35;        // ripple depth relative to the droop
+constexpr double kCrosstalkDb = -58.0;  // channel bleed, rising 6 dB/oct above 1.5 kHz
+constexpr double kInputNoiseDb = -18.0; // input-referred noise equals the stage noise at 18 dB of drive
+constexpr double kInputNoiseMaxGainDb = 24.0; // past this the drive no longer raises the hiss (the first stage is padded)
+
+// What the editor prints on the unit's tag.
+struct UnitSheet { double hissDbfs, humDbfs, driveDeltaDb, outDeltaDb, biasDeltaPct, sagPct, crosstalkDb; };
+
+inline UnitSheet describeUnit(uint32_t serial, int style, double character, const double* styleParams) {
+    const Tolerance L = Tolerance::draw(serial, 0), R = Tolerance::draw(serial, 1);
+    const Flavour& f = kFlavour[style];
+    const double c = clampd(character, 0.0, 1.0), cn = std::pow(c, 1.5);
+    const double b = std::abs(styleParams[P_BIAS]);
+    const double scale = std::max(0.05, b);
+    auto biasPct = [&](const Tolerance& t) { return 100.0 * c * (kTolBiasRel * b * t.bias + kTolBiasAbs * t.biasAbs) / scale; };
+    UnitSheet u;
+    u.hissDbfs = c > 0 ? f.hissDb + 20.0 * std::log10(cn) : -200.0;
+    u.humDbfs = c > 0 ? f.humDb + 20.0 * std::log10(cn) : -200.0;
+    u.driveDeltaDb = kTolSensDb * c * (L.sens - R.sens);
+    u.outDeltaDb = kTolOutDb * c * (L.out - R.out);
+    u.biasDeltaPct = biasPct(L) - biasPct(R);
+    u.sagPct = 100.0 * kSagMax * c * f.sag;
+    u.crosstalkDb = c > 0 ? kCrosstalkDb + 20.0 * std::log10(c) : -200.0;
+    return u;
+}
+
+// A circuit's transfer curve, tabulated for cubic Hermite interpolation. Used when CHARACTER
+// is 0: every core then has the nominal parts, so its curve is fixed and can be built once,
+// off the audio thread. With CHARACTER up, each channel's parts differ and drift, and the
+// core evaluates the exact law instead.
+struct ShapeTable {
+    static constexpr double kLo = -24.0, kHi = 24.0;
+    static constexpr int kPerUnit = 256;
+    std::vector<double> y, d;
+    template <class F> void build(F&& fn) {
+        const int n = static_cast<int>((kHi - kLo) * kPerUnit) + 2;
+        y.resize(static_cast<size_t>(n)); d.resize(static_cast<size_t>(n));
+        const double h = 1.0 / kPerUnit, e = 1e-4 * h;
+        for (int i = 0; i < n; ++i) {
+            const double v = kLo + i * h;
+            y[static_cast<size_t>(i)] = fn(v);
+            d[static_cast<size_t>(i)] = (fn(v + e) - fn(v - e)) / (2.0 * e) * h;   // slope per cell
+        }
+    }
+    bool empty() const { return y.empty(); }
+    inline double eval(double v) const {
+        const double t = (v - kLo) * kPerUnit;
+        const int i = static_cast<int>(t);
+        const double f = t - i, f2 = f * f, f3 = f2 * f;
+        const size_t k = static_cast<size_t>(i);
+        return (2 * f3 - 3 * f2 + 1) * y[k] + (f3 - 2 * f2 + f) * d[k] + (-2 * f3 + 3 * f2) * y[k + 1] + (f3 - f2) * d[k + 1];
+    }
+};
+
 // One style core at the oversampled rate. Unity small-signal gain by design:
 // everything the circuit adds is distortion, dynamics and the voicing EQ.
 struct StyleCore {
@@ -275,6 +419,18 @@ struct StyleCore {
     double ppAmt = 0, ppDrive = 1, ppInvDrive = 1, ppHard = 0;
     int type = 0;
     double knee2 = 0.01, imax = 0, imaxHard = 1, leak = 0;
+    double vt = 0.05, re = 1.0, reOverVt = 20.0, logReOverVt = 3.0, invVt = 20.0;   // bipolar law
+    double nfbG = 1.0, nfbB = 0.0, yPrev = 0.0;
+    long nfbIters = 0;
+    const ShapeTable* tab = nullptr;               // set by the engine at CHARACTER 0: the stage curve
+    const ShapeTable* clTab = nullptr;             // ... and, with feedback, the closed-loop curve
+    double ePrev = 0.0, sPrev = 0.0, dPrev = 1.0;    // global feedback: open-loop gain, return ratio, warm start
+
+    // character (all inert at CHARACTER = 0)
+    double ppEps = 0.0;                    // push-pull imbalance
+    double biasStatic = 0.0, driftGain = 1.0;
+    double sagMax = 0.0, sagEnv = 0.0, V = 1.0, sagAtt = 0.0, sagRel = 0.0, invRail = 1.0;
+    double ripPhase = 0.0, ripInc = 0.0;
 
     // Type 0: solid-state soft saturator with independent rails.
     // Type 1: class-A amplifier law. u is the grid (or base) voltage around a
@@ -287,6 +443,16 @@ struct StyleCore {
             const double L = u >= 0.0 ? railP : railN;
             return L * softSat(u / L, hard);
         }
+        if (type == 2) {
+            // Bipolar transistor with emitter degeneration: base drive u = Vt ln(i/Is) + Re i.
+            // Exponential (soft) towards cutoff, near-linear once Re dominates, then the
+            // collector bottoms out against the supply (the ceiling, imax).
+            // Scaled so the idle current is 1 at u = 0:  u = Vt ln i + Re (i - 1)
+            //   =>  i = (Vt/Re) W( (Re/Vt) exp((u + Re)/Vt) )
+            double ic = lambertWexp(logReOverVt + (u + re) * invVt) / reOverVt;
+            if (imax > 0.0) ic = imax * softSat(ic / imax, imaxHard);
+            return ic;
+        }
         if (u > 0.0) u = railP * softSat(u / railP, 0.5);
         const double v = u + railN;
         const double vp = 0.5 * (v + std::sqrt(v * v + knee2));
@@ -295,47 +461,123 @@ struct StyleCore {
         return ip;
     }
 
-    void prepare(const double* params, double sampleRateOS) {
+    // The stage on its own, normalised to unity slope at the operating point.
+    inline double shapeFast(double v) const {
+        return (tab != nullptr && v > ShapeTable::kLo && v < ShapeTable::kHi - 0.01) ? tab->eval(v) : shape(v);
+    }
+    inline double stage(double u) const {
+        double y = (shapeFast(u + bias) - shapeAtBias) * slopeInv;
+        if (leak > 0.0) y += leak * (u - y);
+        return y;
+    }
+
+    // Global negative feedback round the stage: y = S(G (x - B y)), solved per sample by
+    // Newton's method from the previous sample's answer (at the oversampled rate it moves little).
+    // The closed loop solved to convergence for one input (used to build the table).
+    double closedLoopExact(double x, double y) const {
+        for (int k = 0; k < 60; ++k) {
+            const double e = nfbG * (x - nfbB * y), h = 1e-6 * (1.0 + std::abs(e));
+            const double s0 = stage(e), d = (stage(e + h) - stage(e - h)) / (2.0 * h);
+            const double step = (y - s0) / (1.0 + nfbG * nfbB * std::max(0.0, d));
+            y -= step;
+            if (std::abs(step) < 1e-13) break;
+        }
+        return y;
+    }
+
+    inline double closedLoop(double x) {
+        if (clTab != nullptr && x > ShapeTable::kLo && x < ShapeTable::kHi - 0.01) {
+            const double y = clTab->eval(x);
+            yPrev = y; ePrev = nfbG * (x - nfbB * y); sPrev = y;
+            return y;
+        }
+        // Chord-Newton from the last sample's answer. The slope is a free secant through the
+        // last two operating points (at the oversampled rate they sit close together).
+        double y = yPrev;
+        double e = nfbG * (x - nfbB * y);
+        double s0 = stage(e);
+        const double de = e - ePrev;
+        if (std::abs(de) > 1e-6) dPrev = std::max(0.0, (s0 - sPrev) / de);
+        const double inv = 1.0 / (1.0 + nfbG * nfbB * dPrev);
+        for (int k = 0; k < 4; ++k) {
+            const double step = (y - s0) * inv;
+            y -= step;
+            if (std::abs(step) < 1e-7) break;          // -140 dB: inaudible
+            e = nfbG * (x - nfbB * y);
+            s0 = stage(e);
+            ++nfbIters;
+        }
+        ePrev = e; sPrev = s0;
+        yPrev = y;
+        return y;
+    }
+
+    // tol/character: this channel's parts and how much of their spread to apply (0 = reference).
+    void prepare(const double* params, double sampleRateOS, const Tolerance* tol = nullptr, double character = 0.0,
+                 double sagScale = 0.0, double mainsHz = 60.0) {
         p = params; fs = sampleRateOS;
+        tab = nullptr; clTab = nullptr;
+        const double ch = tol != nullptr ? clampd(character, 0.0, 1.0) : 0.0;
+        static const Tolerance zero {};
+        const Tolerance& t = ch > 0.0 ? *tol : zero;
+        auto corner = [&](double hz, double dev) { return hz * (1.0 + kTolCorner * ch * dev); };
         sens = std::max(1e-6, p[P_SENS]);
-        outScale = dbToGain(p[P_MAKEUP_DB]) / sens;
+        outScale = dbToGain(p[P_MAKEUP_DB]) / sens;          // from the nominal part: a hot channel is also louder
+        if (ch > 0.0) {
+            sens *= dbToGain(kTolSensDb * ch * t.sens);
+            outScale *= dbToGain(kTolOutDb * ch * t.out);
+        }
 
         hasEmph = p[P_EMPH_HZ] > 0.0 && std::abs(p[P_EMPH_DB]) > 1e-6;
         if (hasEmph) {
             const double A = dbToGain(p[P_EMPH_DB]);
-            emphPre.highShelf(fs, p[P_EMPH_HZ], A);
-            emphPost.highShelf(fs, p[P_EMPH_HZ], 1.0 / A);
+            // the record and playback networks are separate parts, so they never cancel exactly
+            emphPre.highShelf(fs, corner(p[P_EMPH_HZ], t.emphPre), A);
+            emphPost.highShelf(fs, corner(p[P_EMPH_HZ], t.emphPost), 1.0 / A);
         }
         hasFocus = p[P_FOCUS_HZ] > 0.0 && std::abs(p[P_FOCUS_DB]) > 1e-6;
         if (hasFocus) {
-            focusPre.peaking(fs, p[P_FOCUS_HZ], p[P_FOCUS_Q], p[P_FOCUS_DB]);
-            focusPost.peaking(fs, p[P_FOCUS_HZ], p[P_FOCUS_Q], -p[P_FOCUS_DB]);
+            focusPre.peaking(fs, corner(p[P_FOCUS_HZ], t.focusPre), p[P_FOCUS_Q], p[P_FOCUS_DB]);
+            focusPost.peaking(fs, corner(p[P_FOCUS_HZ], t.focusPost), p[P_FOCUS_Q], -p[P_FOCUS_DB]);
         }
         hasXf = p[P_XF_AMT] > 0.0;
         xfAmt = p[P_XF_AMT];
         xfDrive = std::max(1e-6, p[P_XF_DRIVE]);
         xfInvDrive = 1.0 / xfDrive;
-        if (hasXf) xfInt.lowpass(fs, p[P_XF_HZ]);
+        if (hasXf) xfInt.lowpass(fs, corner(p[P_XF_HZ], t.xf));
 
-        bias = p[P_BIAS];
-        railP = std::max(1e-3, p[P_RAIL_POS]);
-        railN = std::max(1e-3, p[P_RAIL_NEG]);
-        type = p[P_TYPE] > 0.5 ? 1 : 0;
+        bias = p[P_BIAS] + ch * (kTolBiasRel * std::abs(p[P_BIAS]) * t.bias + kTolBiasAbs * t.biasAbs);
+        railP = std::max(1e-3, p[P_RAIL_POS] * (1.0 + kTolRail * ch * t.railP));
+        railN = std::max(1e-3, p[P_RAIL_NEG] * (1.0 + kTolRail * ch * t.railN));
+        type = p[P_TYPE] > 1.5 ? 2 : (p[P_TYPE] > 0.5 ? 1 : 0);
         hard = type == 0 ? clampd(p[P_HARD], 0.0, 2.0) : std::max(1e-4, p[P_HARD]);
         knee2 = hard * hard;
         imax = 0.0;
         imaxHard = clampd(p[P_IMAX_HARD], 0.0, 2.0);
-        if (type == 1 && p[P_IMAX] > 0.0) {
-            const double v0 = bias + railN, vp0 = 0.5 * (v0 + std::sqrt(v0 * v0 + knee2));
-            imax = p[P_IMAX] * vp0 * std::sqrt(vp0);
+        vt = std::max(1e-3, p[P_VT]);
+        re = railN;                                   // transistor law: RAIL_NEG is the emitter degeneration
+        reOverVt = re / vt;
+        logReOverVt = std::log(reOverVt);
+        invVt = 1.0 / vt;
+        if (p[P_IMAX] > 0.0) {
+            if (type == 1) {
+                const double v0 = bias + railN, vp0 = 0.5 * (v0 + std::sqrt(v0 * v0 + knee2));
+                imax = p[P_IMAX] * vp0 * std::sqrt(vp0);
+            } else if (type == 2) {
+                imax = p[P_IMAX] * shape(bias);      // shape() has no ceiling yet: this is the idle current
+            }
         }
+        nfbG = 1.0 + std::max(0.0, p[P_NFB]);
+        nfbB = (nfbG - 1.0) / nfbG;                   // closed-loop small-signal gain = G / (1 + G B) = 1
+        yPrev = 0.0;
         leak = clampd(p[P_LEAK], 0.0, 0.5);
+        biasStatic = bias;
         shapeAtBias = shape(bias);
         const double e = 1e-5;
         slopeInv = 2 * e / (shape(bias + e) - shape(bias - e));
 
         hasClamp = p[P_CLAMP_VTH] > 0.0 && p[P_CLAMP_RATIO] > 0.0;
-        vth = p[P_CLAMP_VTH];
+        vth = p[P_CLAMP_VTH] * (1.0 + kTolClamp * ch * t.clamp);
         aLeak = 1.0 / (std::max(0.1, p[P_CLAMP_TAU_MS]) * 1e-3 * fs);
         aCharge = p[P_CLAMP_RATIO] * aLeak;
 
@@ -345,23 +587,42 @@ struct StyleCore {
         ppInvDrive = 1.0 / ppDrive;
         ppHard = clampd(p[P_PP_HARD], 0.0, 2.0);
 
-        hasHP = p[P_HP_HZ] > 0.0;        if (hasHP) hp.highpass(fs, p[P_HP_HZ], 0.7071);
-        hasLS = p[P_LS_HZ] > 0.0;        if (hasLS) ls.lowShelf(fs, p[P_LS_HZ], p[P_LS_DB]);
-        hasHS = p[P_HS_HZ] > 0.0;        if (hasHS) hs.highShelf(fs, p[P_HS_HZ], p[P_HS_DB]);
-        hasLP = p[P_LP_HZ] > 0.0;        if (hasLP) lp.lowpass(fs, p[P_LP_HZ]);
+        hasHP = p[P_HP_HZ] > 0.0;        if (hasHP) hp.highpass(fs, corner(p[P_HP_HZ], t.hp), 0.7071);
+        hasLS = p[P_LS_HZ] > 0.0;        if (hasLS) ls.lowShelf(fs, corner(p[P_LS_HZ], t.ls), p[P_LS_DB]);
+        hasHS = p[P_HS_HZ] > 0.0;        if (hasHS) hs.highShelf(fs, corner(p[P_HS_HZ], t.hs), p[P_HS_DB]);
+        hasLP = p[P_LP_HZ] > 0.0;        if (hasLP) lp.lowpass(fs, std::min(corner(p[P_LP_HZ], t.lp), 0.45 * fs));
+
+        ppEps = kTolPP * ch * t.pp;
+        driftGain = 1.0;
+        sagMax = kSagMax * ch * sagScale;
+        sagAtt = 1.0 - std::exp(-1.0 / (0.030 * fs));         // the reservoir cap droops over ~30 ms: transients get through first
+        sagRel = 1.0 - std::exp(-1.0 / (0.300 * fs));         // and recharges over ~300 ms
+        invRail = 2.0 / (railP + railN);
+        ripInc = 6.283185307179586 * mainsHz / fs;
+        if (sagMax <= 0.0) V = 1.0;
+    }
+
+    // Slow thermal wander, set at control rate by the engine.
+    void setDrift(double biasOffset, double gainMul) {
+        bias = biasStatic + biasOffset;
+        shapeAtBias = shape(bias);
+        driftGain = gainMul;
     }
 
     void reset() {
         emphPre.reset(); emphPost.reset(); focusPre.reset(); focusPost.reset();
         xfInt.reset(); hp.reset(); ls.reset(); hs.reset(); lp.reset();
-        vc = 0.0;
+        vc = 0.0; yPrev = 0.0; ePrev = 0.0; sPrev = 0.0; dPrev = 1.0;
+        sagEnv = 0.0; V = 1.0; ripPhase = 0.0;
     }
 
     // `in` is the drive-scaled program signal; returns output at program scale.
-    inline double process(double in) {
-        double x = in * sens;
+    // `noise`: hiss and hum generated by the engine, in program units, entering at the gain stage.
+    inline double process(double in, double noise = 0.0) {
+        double x = in * sens * driftGain;
         if (hasEmph)  x = emphPre.process(x);
         if (hasFocus) x = focusPre.process(x);
+        x += noise * sens;
 
         // Transformer: core flux is the integral of voltage, so bass builds more
         // flux than treble at the same level. Saturating flux pulls the bass peaks down.
@@ -381,13 +642,29 @@ struct StyleCore {
         }
 
         // Asymmetric gain stage around its bias point, normalised to unity slope.
-        double y = (shape(x + bias) - shapeAtBias) * slopeInv;
-        if (leak > 0.0) y += leak * (x - y);
+        // A sagging supply scales the rails by V: the stage clips earlier under load.
+        double y;
+        {
+            const double u = sagMax > 0.0 ? x / V : x;
+            y = nfbG > 1.0 ? closedLoop(u) : stage(u);
+            if (sagMax > 0.0) y *= V;
+        }
 
-        // Symmetric (push-pull style) output stage.
+        // Symmetric (push-pull style) output stage. Mismatched halves let some even harmonics through.
         if (hasPP) {
-            const double s = softSat(y * ppDrive, ppHard) * ppInvDrive;
+            const double yIn = y + ppEps * y * y / (1.0 + y * y);   // ppEps is exactly 0 at CHARACTER 0
+            const double s = softSat(yIn * ppDrive, ppHard) * ppInvDrive;
             y += ppAmt * (s - y);
+        }
+
+        // Supply: current follows the drive, the rails droop and ripple at twice the mains.
+        if (sagMax > 0.0) {
+            const double a = std::abs(x) * invRail;
+            sagEnv += (a > sagEnv ? sagAtt : sagRel) * (a - sagEnv);
+            ripPhase += ripInc;
+            if (ripPhase > 6.283185307179586) ripPhase -= 6.283185307179586;
+            const double r = std::abs(std::sin(ripPhase)) - 0.6366197723675814;
+            V = 1.0 - sagMax * std::min(sagEnv, 1.5) * (1.0 + kRipple * r);
         }
 
         if (hasFocus) y = focusPost.process(y);
@@ -431,6 +708,9 @@ struct Params {
                                  // A change dips the wet for a few ms and snaps the EQs instead of sweeping.
     double focus = 0.0;          // -1..+1: how the circuit is shared between the two halves (L/R or M/S).
                                  // 0 = both fully processed; -1 = only L (or M); +1 = only R (or S).
+    double character = 0.0;      // 0..1: tolerances, drift, sag, hiss, hum, crosstalk
+    double mainsHz = 60.0;       // 60 (Americas) or 50 (most of the world)
+    uint32_t serial = 1;         // which physical unit (seeds the tolerances)
 };
 
 // L/R: left and right each through the circuit. M/S: mid and side each through the circuit.
@@ -477,6 +757,16 @@ public:
         smoothCoef = 1.0 - std::exp(-static_cast<double>(kSub) / (0.040 * fs));
         eqDuckStep = std::min(1.0, static_cast<double>(kSub) / (kEqSwitchFadeSec * fs));
         heatDecay = std::pow(kHeatDecayPer48k, 48000.0 / fs);
+        for (int st = 0; st < kNumStyles; ++st) {        // the nominal curves, for CHARACTER 0
+            StyleCore nominal;
+            nominal.prepare(kStyleTable[st], fsOS);
+            shapeTables[st].build([&](double v) { return nominal.shape(v); });
+            loopTables[st] = ShapeTable();
+            if (kStyleTable[st][P_NFB] > 0.0) {
+                double warm = 0.0;                       // continuation along the curve from its left end
+                loopTables[st].build([&](double x) { warm = nominal.closedLoopExact(x, warm); return warm; });
+            }
+        }
         prepared = true;
         reset();
     }
@@ -505,10 +795,18 @@ public:
         activeStereo = clampStereo(target.stereoMode);
         structHold = 0;
         sEqDuck = prevEqDuck = 1.0;
-        for (auto& c : ch) {
-            c.core.prepare(kStyleTable[activeStyle], fsOS);
+        sChar = clampd(target.character, 0.0, 1.0);
+        drawUnit();
+        for (int i = 0; i < kMaxChannels; ++i) {
+            auto& c = ch[i];
+            prepareCore(c);
             c.core.reset();
             c.fadeFrom = c.core;
+            c.pink[0] = c.pink[1] = c.pink[2] = 0.0;
+            c.humPhase = 0.0;
+            c.driftBias = c.driftGain = 0.0;
+            c.xt.highpass(fs, 1500.0);
+            c.xt.reset();
             c.dc.reset();
             for (auto& f : c.eq) f.reset();
             c.os.reset();
@@ -561,6 +859,13 @@ private:
         EqFilters eq[2];        // [0] pre, [1] post
         std::vector<float> dry;
         int dryPos = 0;
+        // character
+        Tolerance tol;
+        Rng rng { 1 };
+        double pink[3] {};
+        double humPhase = 0.0;
+        double driftBias = 0.0, driftGain = 0.0;
+        OnePole xt;             // crosstalk from the other channel (capacitive: rises with frequency)
     };
 
     static int clampStereo(int v) { return std::max(0, std::min(1, v)); }
@@ -616,11 +921,12 @@ private:
             activeStyle = target.style;
             for (auto& c : ch) {
                 c.fadeFrom = c.core;
-                c.core.prepare(kStyleTable[activeStyle], fsOS);
+                prepareCore(c);
                 c.core.reset();
             }
             fadePos = 0;
         }
+        updateCharacter();
         const double k = smoothCoef;
         prevDriveGain = dbToGain(sDriveDb);
         prevOutGain = dbToGain(sOutDb);
@@ -663,7 +969,8 @@ private:
                 snapEqState();
                 for (auto& c : ch) for (auto& f : c.eq) f.reset();
                 updateFilters(0); updateFilters(1);
-                sEqDuck = eqDuckStep;
+                // stay down until the filters' restart has passed through the circuit and the oversampler
+                structHold = (latency + 2 * kSub - 1) / kSub;
             }
             else sEqDuck = std::max(0.0, sEqDuck - eqDuckStep);
         } else if (sEqDuck < 1.0) {
@@ -697,6 +1004,62 @@ private:
             eq[k].sBumpQ = e.bump ? kBumpQ : 0.7071;
             eq[k].steep = e.steep;
         }
+    }
+
+    // ── character ──
+    void drawUnit() {
+        unitSerial = target.serial;
+        unitMains = target.mainsHz;
+        for (int i = 0; i < kMaxChannels; ++i) {
+            ch[i].tol = Tolerance::draw(unitSerial, i);
+            ch[i].rng = Rng(UINT64_C(0x5EED) + static_cast<uint64_t>(unitSerial) * UINT64_C(7919) + static_cast<uint64_t>(i) * UINT64_C(104729));
+        }
+    }
+
+    void prepareCore(Channel& c) {
+        c.core.prepare(kStyleTable[activeStyle], fsOS, &c.tol, sChar, kFlavour[activeStyle].sag, unitMains);
+        if (sChar <= 0.0) {
+            c.core.tab = &shapeTables[activeStyle];
+            if (!loopTables[activeStyle].empty()) c.core.clTab = &loopTables[activeStyle];
+        }
+        preparedChar = sChar;
+    }
+
+    void updateCharacter() {
+        const double k = smoothCoef;
+        const double tc = clampd(target.character, 0.0, 1.0);
+        if (std::abs(tc - sChar) > 1e-4) sChar += k * (tc - sChar); else sChar = tc;
+        if (target.serial != unitSerial || std::abs(target.mainsHz - unitMains) > 0.5) {
+            drawUnit();
+            for (auto& c : ch) prepareCore(c);
+        } else if (std::abs(sChar - preparedChar) > 0.003 || (sChar <= 0.0 && preparedChar > 0.0)) {
+            for (auto& c : ch) prepareCore(c);
+        }
+        if (sChar <= 0.0) return;
+
+        // thermal drift: an Ornstein-Uhlenbeck walk per channel, partly shared (same room, same warm-up)
+        const double dt = static_cast<double>(kSub) / fs;
+        const double a = dt / kDriftTau, b = std::sqrt(2.0 * a);
+        commonBias += -a * commonBias + b * driftRng.gauss();
+        commonGain += -a * commonGain + b * driftRng.gauss();
+        const double nomBias = std::max(0.05, std::abs(kStyleTable[activeStyle][P_BIAS]));
+        for (auto& c : ch) {
+            c.driftBias += -a * c.driftBias + b * c.rng.gauss();
+            c.driftGain += -a * c.driftGain + b * c.rng.gauss();
+            const double db = 0.6 * commonBias + 0.8 * c.driftBias;
+            const double dg = 0.6 * commonGain + 0.8 * c.driftGain;
+            c.core.setDrift(kDriftBiasRel * sChar * nomBias * db, dbToGain(kDriftGainDb * sChar * dg));
+        }
+    }
+
+    // White + 1/f noise (Kellet's economy pink filter, normalised to unit RMS at 48 kHz).
+    static double colouredNoise(Channel& c, double flicker) {
+        const double w = c.rng.gauss();
+        c.pink[0] = 0.99765 * c.pink[0] + w * 0.0990460;
+        c.pink[1] = 0.96300 * c.pink[1] + w * 0.2965164;
+        c.pink[2] = 0.57000 * c.pink[2] + w * 1.0526913;
+        const double pk = (c.pink[0] + c.pink[1] + c.pink[2] + w * 0.1848) * kPinkNorm;
+        return (1.0 - flicker) * w + flicker * pk;
     }
 
     void updateFilters(int q) {
@@ -733,6 +1096,20 @@ private:
         const double sens = ch[0].core.sensitivity();
         int fp = fadePos, fpEnd = fadePos;
 
+        // character: noise levels for this sub-block, and a copy of the inputs for crosstalk
+        const bool analog = sChar > 0.0;
+        const Flavour& fl = kFlavour[activeStyle];
+        const double cn = std::pow(sChar, 1.5);
+        const double hissAmp = analog ? dbToGain(fl.hissDb) * cn : 0.0;
+        const double humAmp = analog ? dbToGain(fl.humDb) * cn : 0.0;
+        const double inNoiseAmp = hissAmp * dbToGain(kInputNoiseDb) * std::min(1.0, dbToGain(kInputNoiseMaxGainDb) / std::max(1e-9, g1));
+        const double xtAmt = analog && numCh > 1 ? dbToGain(kCrosstalkDb) * sChar : 0.0;
+        const double humInc = 6.283185307179586 * unitMains / fs;
+        float inCopy[kMaxChannels][kSub];
+        if (xtAmt > 0.0)
+            for (int c = 0; c < numCh; ++c)
+                std::memcpy(inCopy[c], io[c] + offset, sizeof(float) * static_cast<size_t>(len));
+
         for (int c = 0; c < numCh; ++c) {
             Channel& C = ch[c];
             float* x = io[c] + offset;
@@ -757,8 +1134,20 @@ private:
                     continue;
                 }
 
-                // pre EQ: shapes what distorts
-                double s = applyEq(C.eq[0], eq[0], in);
+                // crosstalk from the other channel, then the pre EQ (shapes what distorts)
+                double s = in;
+                if (xtAmt > 0.0) s += xtAmt * C.xt.process(inCopy[1 - c][i] * (i0 + (i1 - i0) * t));
+                s = applyEq(C.eq[0], eq[0], s);
+                double stageNoise = 0.0;
+                if (analog) {
+                    s += inNoiseAmp * (1.0 + 0.15 * C.tol.hiss) * colouredNoise(C, fl.flicker);   // input stage, amplified by the drive
+                    C.humPhase += humInc;
+                    if (C.humPhase > 6.283185307179586) C.humPhase -= 6.283185307179586;
+                    const double ph = C.humPhase + C.tol.humPhase;
+                    const double hum = std::sin(ph) + 0.5 * C.tol.hum2 * std::sin(2.0 * ph + 1.1)
+                                     + 0.9 * C.tol.hum3 * (std::abs(std::sin(ph)) - 0.6366197723675814);   // rectifier buzz
+                    stageNoise = hissAmp * (1.0 + 0.15 * C.tol.hiss) * colouredNoise(C, fl.flicker) + humAmp * hum;
+                }
                 s *= g0 + (g1 - g0) * t;
 
                 {   // heat meter: level against the clip rail, per channel
@@ -770,10 +1159,10 @@ private:
                 // oversampled circuit
                 C.os.up(s, osBuf.data());
                 for (int k = 0; k < F; ++k) {
-                    double y = C.core.process(osBuf[static_cast<size_t>(k)]);
+                    double y = C.core.process(osBuf[static_cast<size_t>(k)], stageNoise);
                     if (fp < styleFadeLen) {
                         const double w = static_cast<double>(fp) / styleFadeLen;
-                        y = w * y + (1.0 - w) * C.fadeFrom.process(osBuf[static_cast<size_t>(k)]);
+                        y = w * y + (1.0 - w) * C.fadeFrom.process(osBuf[static_cast<size_t>(k)], stageNoise);
                         ++fp;
                     }
                     osBuf[static_cast<size_t>(k)] = y;
@@ -809,6 +1198,7 @@ private:
     int maxBlock = 512, os = 2, latency = 0;
     bool prepared = false;
     Channel ch[kMaxChannels];
+    ShapeTable shapeTables[kNumStyles], loopTables[kNumStyles];
     std::vector<double> osBuf;
 
     Params target, cur;
@@ -828,6 +1218,12 @@ private:
     EqParams heldPre, heldPost;
     double sFocus = 0.0, prevFocus = 0.0;
     std::atomic<float> heatDb { -120.0f };
+
+    double sChar = 0.0, preparedChar = 0.0, unitMains = 60.0;
+    uint32_t unitSerial = 1;
+    Rng driftRng { 0xD81F7ull };
+    double commonBias = 0.0, commonGain = 0.0;
+    static constexpr double kPinkNorm = 0.2;
 };
 
 } // namespace kiln

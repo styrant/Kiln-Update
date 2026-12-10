@@ -92,6 +92,14 @@ AudioProcessorValueTreeState::ParameterLayout KilnAudioProcessor::createLayout()
             return a == 100 && b == 100 ? String ("even") : String (a) + " / " + String (b);
         })));
 
+    layout.add (std::make_unique<AudioParameterFloat> (ParameterID { ids::character, v }, "Character",
+        NormalisableRange<float> (0.0f, 100.0f, 0.1f), 0.0f,
+        AudioParameterFloatAttributes().withLabel ("%").withStringFromValueFunction ([] (float x, int)
+        {
+            return x < 0.05f ? String ("Pristine") : String (roundToInt (x)) + "%";
+        })));
+    layout.add (std::make_unique<AudioParameterChoice> (ParameterID { ids::mains, v }, "Mains", StringArray { "60 Hz", "50 Hz" }, 0));
+
     return layout;
 }
 
@@ -124,6 +132,22 @@ KilnAudioProcessor::KilnAudioProcessor()
     pInput = apvts.getRawParameterValue (ids::input);
     pStereo = apvts.getRawParameterValue (ids::stereo);
     pFocus = apvts.getRawParameterValue (ids::focus);
+    pChar = apvts.getRawParameterValue (ids::character);
+    pMains = apvts.getRawParameterValue (ids::mains);
+    setSerial ((uint32_t) Random::getSystemRandom().nextInt ({ 1, 10000 }));   // every new instance is its own unit
+}
+
+void KilnAudioProcessor::setSerial (uint32_t s)
+{
+    serial.store (jlimit<uint32_t> (1, 9999, s));
+    apvts.state.setProperty ("unit", (int) serial.load(), nullptr);
+}
+
+void KilnAudioProcessor::swapUnit()
+{
+    uint32_t s = serial.load();
+    while (s == serial.load()) s = (uint32_t) Random::getSystemRandom().nextInt ({ 1, 10000 });
+    setSerial (s);
 }
 
 bool KilnAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
@@ -174,6 +198,9 @@ kiln::Params KilnAudioProcessor::readParams() const
         }
         p.eqRoute = 1 + place;
     }
+    p.character = pChar->load() * 0.01;
+    p.mainsHz = pMains->load() > 0.5f ? 50.0 : 60.0;
+    p.serial = serial.load();
     return p;
 }
 
@@ -311,7 +338,9 @@ void KilnAudioProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer&)
     {
         for (int i = 0; i < n; ++i)
         {
-            osFadeGain = pendingOs >= 0 ? jmax (0.0f, osFadeGain - osFadeStep) : jmin (1.0f, osFadeGain + osFadeStep);
+            if (pendingOs >= 0) osFadeGain = jmax (0.0f, osFadeGain - osFadeStep);
+            else if (osHold > 0) --osHold;
+            else osFadeGain = jmin (1.0f, osFadeGain + osFadeStep);
             for (int c = 0; c < numCh; ++c)
                 buffer.setSample (c, i, buffer.getSample (c, i) * osFadeGain);
         }
@@ -321,6 +350,7 @@ void KilnAudioProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer&)
             const int target = jlimit (0, 3, (int) pOs->load());
             switchEngine (target);
             pendingOs = -1;
+            osHold = bypassLen;
         }
     }
     storePeak (outputPeak, buffer, numCh, 1.0f);
@@ -340,7 +370,7 @@ void KilnAudioProcessor::processBlockBypassed (AudioBuffer<float>& buffer, MidiB
 
     // Nothing is audible from the engine here, so an oversampling change can switch at once.
     const int os = jlimit (0, 3, (int) pOs->load());
-    if (os != activeOs) { switchEngine (os); osFadeGain = 1.0f; pendingOs = -1; }
+    if (os != activeOs) { switchEngine (os); osFadeGain = 1.0f; pendingOs = -1; osHold = 0; }
 
     // Keep the engine warm on a copy (chunked, in case the host sends a bigger block than promised).
     for (int start = 0; start < n; start += scratch.getNumSamples())
@@ -411,8 +441,11 @@ void KilnAudioProcessor::setStateInformation (const void* data, int sizeInBytes)
     if (auto xml = getXmlFromBinary (data, sizeInBytes))
         if (xml->hasTagName (apvts.state.getType()))
         {
+            const uint32_t mine = serial.load();
             convertEqPlacement (*xml);
             apvts.replaceState (ValueTree::fromXml (*xml));
+            const int stored = apvts.state.getProperty ("unit", 0);
+            setSerial (stored > 0 ? (uint32_t) stored : mine);   // sessions from before CHARACTER keep this instance's unit
         }
 }
 

@@ -21,8 +21,19 @@ const Rectangle<int> kRipples   { 418, 94, 328, 318 };   // past the drive frame
 const Rectangle<int> kMix      { 748, kTop, 280, 130 };
 const Rectangle<int> kOutStrip { 1044, kTop, 96, kPanelH };
 const Rectangle<int> kCircuits { 24, kTop + kPanelH + 20, kW - 48, 88 };
-constexpr int kFooterY = 524;
-const Rectangle<int> kSettingsPanel { 24, kFooterY - 2 - vr::SettingsOverlay::kPanelHeight, 340, vr::SettingsOverlay::kPanelHeight };
+constexpr float kDescY = 514.0f;            // the selected circuit, in the brand's voice
+constexpr float kCharRuleY = 560.0f;        // 04 · CHARACTER
+const Rectangle<int> kGear { 660, 652, 140, 24 };
+const Rectangle<int> kSettingsPanel { kGear.getX(), kGear.getY() - 4 - vr::SettingsOverlay::kPanelHeight, 340, vr::SettingsOverlay::kPanelHeight };
+constexpr float kFooterY = 688.0f;
+
+const char* kDescriptions[] = {
+    "a valve tape preamp. pentodes into one output valve with feedback, so even hard clipping stays smooth.",
+    "a british console channel. silicon class a, transformer weight below, air on top.",
+    "an early germanium channel. thick and a little dark, its leakage means it never quite squares off.",
+    "one valve, even harmonics. the bias moves with the signal, so the punch survives.",
+    "the hungrier valve. bright and hot, and it breaks up when you lean on it.",
+};
 }
 
 KilnView::KilnView (KilnAudioProcessor& p)
@@ -50,6 +61,7 @@ KilnView::KilnView (KilnAudioProcessor& p)
       scope (p),
       inputMeter (p, false),
       outputMeter (p, true),
+      heat (p),
       circuits (p.apvts),
       eqTab ({ "PRE", "POST" }, "Two EQs, set independently. PRE sits before the circuit and changes what distorts; "
                                 "POST sits after it and shapes the result. The dashed curve is the one not shown."),
@@ -59,13 +71,18 @@ KilnView::KilnView (KilnAudioProcessor& p)
       linkPlace (p.apvts, ids::eqLinkPlace, { "PRE", "SPLIT", "POST" },
                  "Where the linked EQ sits. Pre: it all shapes what distorts. Split: low cut and tone before, high cut after. "
                  "Post: the circuit sees the raw signal and the EQ shapes the result."),
+      character (p.apvts, ids::character, "CHARACTER"),
+      unitTag (p),
+      mains (p.apvts, ids::mains, "MAINS", { "60 Hz", "50 Hz" }),
+      oversampling (p.apvts),
       settingsButton (p.apvts),
       settings (p.apvts)
 {
     addAndMakeVisible (ripples);
     for (auto* c : std::initializer_list<Component*> { &drive, &preLow, &preTone, &preHigh, &postLow, &postTone, &postHigh, &mix, &output,
                                                        &slam, &preBump, &preSteep, &postBump, &postSteep, &delta, &autoGain, &shape, &scope, &inputMeter, &outputMeter,
-                                                       &circuits, &eqTab, &eqLink, &linkPlace, &input, &settingsButton })
+                                                       &circuits, &eqTab, &eqLink, &linkPlace, &input, &heat, &character, &unitTag,
+                                                       &mains, &oversampling, &settingsButton })
         addAndMakeVisible (c);
 
     drive.slider.setTooltip ("How hard the circuit is pushed. The ripples widen as it heats up.");
@@ -78,6 +95,11 @@ KilnView::KilnView (KilnAudioProcessor& p)
     mix.slider.setTooltip ("Blend with the dry signal (time-aligned, so no phasing).");
     output.slider.setTooltip ("Final output level, after the mix.");
     input.slider.setTooltip ("Input level, before everything else. Pushes the whole chain harder or softer.");
+    character.slider.setTooltip ("How much of a real unit you hear: mismatched parts between the channels, thermal drift, "
+                                 "a supply that sags under load and ripples at twice the mains, and the hiss and hum. "
+                                 "At zero it is the fitted reference, exactly.");
+    mains.setTooltip ("The mains frequency the unit hums at: 60 Hz in the Americas, 50 Hz in most of the world.");
+    circuits.onChange = [this] (int) { repaint (24, (int) kDescY, kWidth - 48, 24); };
 
     addChildComponent (settings);
     settingsButton.onClick = [this] { showSettings (! settings.isVisible()); };
@@ -92,7 +114,7 @@ KilnView::KilnView (KilnAudioProcessor& p)
     linkWatch = std::make_unique<juce::ParameterAttachment> (*p.apvts.getParameter (ids::eqLink), [this] (float) { updateEqView(); });
     showEq ((int) p.apvts.state.getProperty ("eqTab", 0));
 
-    grain = vr::makeGrain (kWidth, kHeight, 11);
+    plate = vr::depth::faceplate (kWidth, kHeight);
     setBufferedToImage (true);
     setSize (kWidth, kHeight);
 }
@@ -173,44 +195,63 @@ void KilnView::paint (Graphics& g)
 {
     using namespace vr;
     const auto& f = *fonts;
-    g.fillAll (col::ink);
+    // the faceplate: powder-coated steel, a screw in each corner
+    g.drawImage (plate, getLocalBounds().toFloat());
+    for (auto pt : { Point<float> (14.0f, 35.0f), Point<float> ((float) kWidth - 14.0f, 35.0f),
+                     Point<float> (14.0f, (float) kHeight - 14.0f), Point<float> ((float) kWidth - 14.0f, (float) kHeight - 14.0f) })
+        depth::screw (g, pt, 5.0f, pt.x * 0.01f + pt.y * 0.02f);
 
-    const auto header = Rectangle<float> (0.0f, 0.0f, (float) kWidth, 68.0f);
-    g.setColour (col::bone);
-    g.fillRect (header);
-    text (g, "Kiln", { 26.0f, 8.0f, 110.0f, 52.0f }, f.display (42.0f), col::ink, Justification::centredLeft);
-    text (g, "five-circuit saturator", { 128.0f, 27.0f, 220.0f, 22.0f }, f.body (14.5f), col::ink.withAlpha (0.72f),
-          Justification::centredLeft);
-    text (g, "VELVET RIPPLE", { (float) kWidth - 360.0f, 22.0f, 260.0f, 24.0f }, f.label (11.0f, 0.34f), col::ink,
-          Justification::centredRight);
-    drawEmblem (g, f, { (float) kWidth - 46.0f, 34.0f }, 17.0f, col::ink);
-
-    auto section = [&] (Rectangle<int> area, const juce::String& label)
+    // the nameplate: a bone enamel plate, lettering stamped into it
+    const auto plateR = Rectangle<float> (30.0f, 8.0f, (float) kWidth - 60.0f, 54.0f);
+    depth::raised (g, plateR, depth::mat::enamel, 4.0f, 4.0f, 0.06f);
+    for (auto pt : { Point<float> (plateR.getX() + 11.0f, plateR.getCentreY()), Point<float> (plateR.getRight() - 11.0f, plateR.getCentreY()) })
+        depth::screw (g, pt, 4.0f, 0.3f);
+    auto stamped = [&] (const juce::String& s, Rectangle<float> r, const juce::Font& font, juce::Colour c, Justification j)
     {
-        const float y = 84.0f;
+        text (g, s, r.translated (0.0f, 1.0f), font, juce::Colours::white.withAlpha (0.7f), j);   // lit lower edge of the stamp
+        text (g, s, r, font, c, j);
+    };
+    stamped ("Kiln", { 62.0f, 8.0f, 110.0f, 54.0f }, f.display (42.0f), col::ink, Justification::centredLeft);
+    stamped ("five-circuit saturator", { 160.0f, 28.0f, 220.0f, 22.0f }, f.body (14.5f), col::ink.withAlpha (0.72f), Justification::centredLeft);
+    stamped ("VELVET RIPPLE", { (float) kWidth - 410.0f, 23.0f, 260.0f, 24.0f }, f.label (11.0f, 0.34f), col::ink, Justification::centredRight);
+    drawEmblem (g, f, { (float) kWidth - 100.0f, 36.0f }, 16.0f, juce::Colours::white.withAlpha (0.6f));
+    drawEmblem (g, f, { (float) kWidth - 100.0f, 35.0f }, 16.0f, col::ink);
+
+    // section rules: number, name, hairline
+    auto section = [&] (Rectangle<int> area, const juce::String& label, float y = 84.0f, float rightGap = 0.0f)
+    {
         const float x0 = (float) area.getX(), x1 = (float) area.getRight();
-        text (g, label, { x0, y - 7.0f, 140.0f, 14.0f }, f.mono (10.0f, 0.06f), col::hair (0.55f), Justification::centredLeft);
+        text (g, label, { x0, y - 7.0f, 160.0f, 14.0f }, f.mono (10.0f, 0.06f), col::hair (0.55f), Justification::centredLeft);
         const float tw = GlyphArrangement::getStringWidth (f.mono (10.0f, 0.06f), label) + 10.0f;
         g.setColour (col::hair (0.16f));
-        g.drawHorizontalLine ((int) y, x0 + tw, area == kShape ? x1 - 58.0f : x1);   // SHAPE: room for LINK
+        g.drawHorizontalLine ((int) y, x0 + tw, x1 - rightGap);
     };
     section (kInStrip, "IN");
-    section (kShape, "SHAPE");
-    section (kDrive, "DRIVE");
-    section (kMix, "MIX");
+    section (kShape, juce::String::fromUTF8 ("01 \xc2\xb7 SHAPE"), 84.0f, 58.0f);   // room for LINK
+    section (kDrive, juce::String::fromUTF8 ("02 \xc2\xb7 DRIVE"));
+    section (kMix, juce::String::fromUTF8 ("03 \xc2\xb7 MIX"));
     section (kOutStrip, "OUT");
 
-    // the two meter strips get a hairline frame; the drive field has none, its rings fade out instead
-    g.setColour (col::hair (0.10f));
-    g.drawRect (kInStrip.toFloat(), 1.0f);
-    g.drawRect (kOutStrip.toFloat(), 1.0f);
+    // the screens and meters sit in screwed bezels; the drive field has none, its rings fade into the plate
+    depth::bezel (g, kShape.toFloat(), 7.0f);
+    depth::bezel (g, kMix.toFloat(), 7.0f);
+    depth::bezel (g, heat.getBounds().toFloat(), 6.0f, false);
+    depth::bezel (g, inputMeter.getBounds().toFloat(), 6.0f, false);
+    depth::bezel (g, outputMeter.getBounds().toFloat(), 6.0f, false);
 
-    g.setColour (col::hair (0.16f));
-    g.drawHorizontalLine (kFooterY, 24.0f, (float) kWidth - 24.0f);
-    text (g, juce::String::fromUTF8 ("VR \xc2\xb7 KILN \xc2\xb7 MMXXVI"), { (float) kWidth - 260.0f, kFooterY + 10.0f, 236.0f, 24.0f },
+    // selected circuit, in the brand's voice
+    text (g, kDescriptions[juce::jlimit (0, 4, circuits.selected())], { 24.0f, kDescY, (float) kWidth - 48.0f, 24.0f },
+          f.body (13.0f), col::bone.withAlpha (0.72f));
+
+    // 04 · character
+    section ({ 24, 0, kWidth - 48, 0 }, juce::String::fromUTF8 ("04 \xc2\xb7 CHARACTER"), kCharRuleY);
+    depth::recess (g, unitTag.getBounds().toFloat().withTrimmedLeft (30.0f).reduced (-2.0f, 2.0f), juce::Colour (0xff120f0d), 4.0f, 8.0f);
+
+    // footer
+    text (g, juce::String::fromUTF8 ("VR \xc2\xb7 KILN \xc2\xb7 MMXXVI"), { (float) kWidth - 260.0f, kFooterY, 236.0f, 20.0f },
           f.mono (9.5f, 0.08f), col::hair (0.4f), Justification::centredRight);
-    text (g, "made by hand, in arizona.", { (float) kWidth * 0.5f - 150.0f, kFooterY + 10.0f, 300.0f, 24.0f }, f.body (11.0f), col::hair (0.35f));
-    g.drawImageAt (grain, 0, 0, false);
+    text (g, "made by hand, in arizona.", { (float) kWidth - 470.0f, kFooterY, 200.0f, 20.0f }, f.body (11.0f), col::hair (0.35f),
+          Justification::centredLeft);
 }
 
 void KilnView::resized()
@@ -247,18 +288,25 @@ void KilnView::resized()
     }
     slam.setBounds (kDrive.getCentreX() - 50, kDrive.getBottom() - 46, 100, 32);
 
-    // MIX: scope, mix, delta and auto
+    // MIX: scope, the heat meter beside the mix knob, delta and auto
     scope.setBounds (kMix);
-    mix.setBounds (kMix.getCentreX() - kw / 2, ky, kw, kh);
-    delta.setBounds (kMix.getCentreX() - 8 - 62, ky + kh + 6, 62, 24);
-    autoGain.setBounds (kMix.getCentreX() + 8, ky + kh + 6, 62, 24);
+    heat.setBounds (kMix.getX(), ky + 8, 150, 100);
+    mix.setBounds (kMix.getRight() - kw - 14, ky, kw, kh);
+    delta.setBounds (heat.getBounds().getCentreX() - 31, ky + kh + 6, 62, 24);
+    autoGain.setBounds (mix.getBounds().getCentreX() - 31, ky + kh + 6, 62, 24);
 
     // OUT strip
     outputMeter.setBounds (kOutStrip.getX(), kOutStrip.getY(), kOutStrip.getWidth(), 172);
     output.setBounds (kOutStrip.getX(), kOutStrip.getBottom() - kh - 4, kOutStrip.getWidth(), kh);
 
-    settingsButton.setBounds (24, kFooterY + 10, 120, 24);
     circuits.setBounds (kCircuits);
+
+    // 04 · CHARACTER: amount, the unit's tag, mains and oversampling, the settings gear
+    character.setBounds (24, (int) kCharRuleY + 12, 96, 112);
+    unitTag.setBounds (136, (int) kCharRuleY + 18, 480, 100);
+    mains.setBounds (kGear.getX(), (int) kCharRuleY + 28, 260, 20);
+    oversampling.setBounds (kGear.getX(), (int) kCharRuleY + 60, 260, 20);
+    settingsButton.setBounds (kGear);
     settings.setBounds (getLocalBounds());
     settings.setPanel (kSettingsPanel);
 }

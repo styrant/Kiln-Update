@@ -36,6 +36,8 @@ inline constexpr const char* eqLink = "eqlink";
 inline constexpr const char* eqLinkPlace = "eqlinkplace";
 // Retired: the old single-EQ placement switch (Pre / Split / Post). Read only to convert old sessions.
 inline constexpr const char* eqPlacementOld = "eqplacement";
+inline constexpr const char* character = "character";
+inline constexpr const char* mains = "mains";
 }
 
 class KilnAudioProcessor : public juce::AudioProcessor
@@ -78,6 +80,10 @@ public:
     // Peak input level (after the Input trim) since the last call; the meter takes and clears it.
     float takeInputPeak (int ch) { return inputPeak[(size_t) juce::jlimit (0, 1, ch)].exchange (0.0f, std::memory_order_relaxed); }
     float takeOutputPeak (int ch) { return outputPeak[(size_t) juce::jlimit (0, 1, ch)].exchange (0.0f, std::memory_order_relaxed); }
+
+    // Character: which physical unit this instance is. Saved with the session.
+    uint32_t getSerial() const { return serial.load(); }
+    void swapUnit();
     kiln::Params currentParams() const { return readParams(); }
 
 private:
@@ -95,6 +101,7 @@ private:
     // Oversampling change: fade out, switch engines (new latency), fade back in.
     float osFadeGain = 1.0f, osFadeStep = 0.01f;
     int pendingOs = -1;
+    int osHold = 0;   // after a switch: stay silent until the new engine's output arrives, then fade in
 
     // While bypassed the engine keeps running on a scratch copy, so un-bypassing is seamless.
     juce::AudioBuffer<float> scratch;
@@ -127,6 +134,10 @@ private:
     std::atomic<float>* pInput = nullptr;
     std::atomic<float>* pStereo = nullptr;
     std::atomic<float>* pFocus = nullptr;
+    std::atomic<float>* pChar = nullptr;
+    std::atomic<float>* pMains = nullptr;
+    std::atomic<uint32_t> serial { 1 };
+    void setSerial (uint32_t);
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (KilnAudioProcessor)
 };

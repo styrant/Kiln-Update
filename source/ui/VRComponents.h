@@ -3,6 +3,7 @@
 
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "VRTheme.h"
+#include "VRDepth.h"
 #include "../PluginProcessor.h"
 
 namespace vr {
@@ -139,6 +140,13 @@ private:
     juce::Point<float> knobCentre;
     float knobRadius = 80.0f, phase = 0.0f, time = 0.0f, heat = 0.0f;
     float featherTop = 0.0f, featherSides = 0.0f;
+    // the rings are drawn into this, then faded to transparent at the edges (so they melt into
+    // whatever is behind them: the plate isn't one flat colour)
+    juce::Image rings;
+    std::vector<float> mask;
+    int maskW = 0, maskH = 0;
+    float maskTop = -1.0f, maskSides = -1.0f;
+    void drawRings (juce::Graphics&, float d);
     float drawnDrive = -1.0f;
     bool drawnSlam = false;
 };
@@ -330,7 +338,7 @@ public:
     void typeValue();
 };
 
-// The settings popover: oversampling and stereo mode. Covers the whole view while open;
+// The settings popover: stereo mode, focus and tooltips (oversampling sits in the CHARACTER row). Covers the whole view while open;
 // a click outside the panel closes it.
 class SettingsOverlay : public juce::Component
 {
@@ -341,16 +349,69 @@ public:
     void mouseDown (const juce::MouseEvent&) override;
     std::function<void()> onClose;
     std::function<void (bool)> onTooltipsChanged;
-    static constexpr int kPanelHeight = 168;
+    static constexpr int kPanelHeight = 140;
 
 private:
     juce::SharedResourcePointer<BrandFonts> fonts;
     juce::SharedResourcePointer<UiPrefs> prefs;
     juce::Rectangle<int> panel;
-    OversamplingSelector oversampling;
     ChoiceStrip stereo;
     FocusBar focus;
     ChoiceStrip tooltips;
+};
+
+// Paper-faced needle meter: how far past the clip rail the circuit is being driven.
+class NeedleMeter : public juce::Component, public juce::SettableTooltipClient, private juce::Timer
+{
+public:
+    explicit NeedleMeter (KilnAudioProcessor& p);
+    void paint (juce::Graphics&) override;
+
+private:
+    void timerCallback() override;
+    KilnAudioProcessor& proc;
+    juce::SharedResourcePointer<BrandFonts> fonts;
+    float needleDb = -30.0f;
+};
+
+// A small labelled row of printed squares bound to a choice parameter (MAINS 60 | 50).
+class ChoiceRow : public juce::Component, public juce::SettableTooltipClient
+{
+public:
+    ChoiceRow (juce::AudioProcessorValueTreeState& state, const juce::String& paramId, const juce::String& label,
+               juce::StringArray items, float labelWidth = 104.0f, float cellWidth = 46.0f);
+    void paint (juce::Graphics&) override;
+    void mouseDown (const juce::MouseEvent&) override;
+
+private:
+    juce::Rectangle<float> cell (int i) const;
+    juce::SharedResourcePointer<BrandFonts> fonts;
+    std::unique_ptr<juce::ParameterAttachment> attachment;
+    juce::String label;
+    juce::StringArray items;
+    float labelW, cellW;
+    int current = 0;
+};
+
+// The unit's inspection tag: which physical box this instance is, and how it misbehaves.
+// Click it to swap for another unit off the shelf.
+class UnitTag : public juce::Component, public juce::SettableTooltipClient, private juce::Timer
+{
+public:
+    explicit UnitTag (KilnAudioProcessor& p);
+    void paint (juce::Graphics&) override;
+    void mouseDown (const juce::MouseEvent&) override;
+    void mouseEnter (const juce::MouseEvent&) override { hover = true; repaint(); }
+    void mouseExit (const juce::MouseEvent&) override { hover = false; repaint(); }
+
+private:
+    void timerCallback() override;
+    KilnAudioProcessor& proc;
+    juce::SharedResourcePointer<BrandFonts> fonts;
+    uint32_t shownSerial = 0;
+    int shownStyle = -1, shownMains = -1;
+    float shownChar = -1.0f;
+    bool hover = false;
 };
 
 // The circular VR emblem: Boldonse VR orbited by mono text.

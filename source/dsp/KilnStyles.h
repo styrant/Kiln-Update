@@ -35,47 +35,54 @@ enum StyleParam : int {
     P_HS_HZ,           // voicing: high shelf corner (Hz), 0 = off
     P_HS_DB,
     P_LP_HZ,           // voicing: 1st-order low-pass (Hz), 0 = off
-    P_TYPE,            // gain stage law: 0 = solid-state soft saturator, 1 = class-A power law (valve/transistor)
+    P_TYPE,            // gain stage law: 0 = soft saturator, 1 = valve (Child's 3/2 law), 2 = bipolar transistor (Ebers-Moll, degenerated)
     P_IMAX,            // class-A: current ceiling as a multiple of the idle current (0 = none)
     P_IMAX_HARD,       // class-A: ceiling knee hardness
-    P_LEAK,            // linear leakage past the knee (local feedback): the stage never fully squares off
+    P_LEAK,            // linear leakage past the knee: the stage never fully squares off (germanium: collector leakage)
+    P_NFB,             // global negative feedback round the stage: open-loop gain = 1 + NFB, closed-loop gain stays 1
+    P_VT,              // transistor law: thermal voltage in input units (smaller = sharper exponential, more 2nd harmonic)
     P_COUNT
 };
 
 // Short names and one-line descriptions used by the UI.
 static constexpr const char* kStyleNames[kNumStyles] = { "TAPE", "DESK", "GERM", "TRIODE", "PENTODE" };
 static constexpr const char* kStyleBlurbs[kNumStyles] = {
-    "tube tape preamp: emphasis, push-pull, smooth",
-    "transistor console: transformer weight, airy top",
-    "germanium channel: thick lows, focused mids",
-    "triode valve: even harmonics, punchy",
-    "pentode valve: hot, bright, breaks up"
+    "Ampex 350 preamp: pentodes, single-ended output, feedback",
+    "EMI TG channel: silicon class A, transformer weight",
+    "Neve 1057: germanium class A into a gapped transformer",
+    "Culture Vulture T: 6AS6 as a triode, even harmonics",
+    "Culture Vulture P1: 6AS6 as a pentode, breaks up"
 };
 
 // Parameter table [style][param]. Mutable so the measurement harness can fit it;
 // the plugin treats it as constant.
 inline double kStyleTable[kNumStyles][P_COUNT] = {
-    // SENS | MAKEUP_DB | EMPH_HZ | EMPH_DB | FOCUS_HZ | FOCUS_DB | FOCUS_Q | XF_AMT | XF_HZ | XF_DRIVE | BIAS | RAIL_POS | RAIL_NEG | HARD | CLAMP_VTH | CLAMP_RATIO | CLAMP_TAU_MS | PP_AMT | PP_DRIVE | PP_HARD | HP_HZ | LS_HZ | LS_DB | HS_HZ | HS_DB | LP_HZ | TYPE | IMAX | IMAX_HARD | LEAK
-    // TAPE (Ampex 350-style tube tape preamp)
-    { 3.407, -1.5, 8000, 9.579, 0, 0, 0.7, 0.5, 40, 1,
-      0.231, 1, 1, 1.5, 0, 0, 30, 1, 0.3999, 0.8891,
-      0, 0, 0, 12000, 1.3, 0, 0, 0, 1, 0 },
-    // DESK (EMI TG-style transistor channel)
-    { 0.5752, 0, 0, 0, 0, 0, 0.7, 0.8, 30, 1.5,
-      -0.2384, 0.3216, 0.6884, 0.1737, 0.2384, 2.392, 25, 0, 1, 1,
-      0, 80, 0.8, 9000, 2.85, 0, 1, 4.386, 0.249, 0 },
-    // GERM (Neve 1057-style germanium channel)
-    { 3.3006, 0, 0, 0, 0, 0, 0.7, 1, 50, 1.117,
-      0.0028455, 1.07533, 1.99816, 0.313942, 0, 0, 30, 0, 1, 1,
-      0, 0, 0, 0, 0, 17700, 0, 0, 1, 0.00605824 },
-    // TRIODE (Culture Vulture triode-style)
-    { 0.9703, 0, 0, 0, 0, 0, 0.7, 0, 30, 1,
-      -0.888, 0.03833, 2, 0.1207, 0.888, 3.924, 136, 0, 1, 1,
-      0, 0, 0, 10000, 2.25, 0, 1, 0, 1, 0 },
-    // PENTODE (Culture Vulture pentode-style)
-    { 0.931, 0, 0, 0, 0, 0, 0.7, 0, 30, 1,
-      -0.4159, 0.09138, 0.8908, 0.07014, 0.4159, 3.831, 30, 0.3879, 0.5223, 1,
-      26.5, 0, 0, 0, 0, 0, 1, 2.219, 0.9297, 0 },
+    // SENS | MAKEUP_DB | EMPH_HZ | EMPH_DB | FOCUS_HZ | FOCUS_DB | FOCUS_Q | XF_AMT | XF_HZ | XF_DRIVE | BIAS | RAIL_POS | RAIL_NEG | HARD | CLAMP_VTH | CLAMP_RATIO | CLAMP_TAU_MS | PP_AMT | PP_DRIVE | PP_HARD | HP_HZ | LS_HZ | LS_DB | HS_HZ | HS_DB | LP_HZ | TYPE | IMAX | IMAX_HARD | LEAK | NFB | VT
+    // TAPE (Ampex 350: 12SJ7 pentodes into a single-ended 6F6 output, resistor feedback, transformers)
+    { 0.919225, -1.5, 0, 0, 0, 0, 0.7, 0.5, 40, 0.972197,
+      -0.706606, 0.108447, 1.6193, 0.0760459, 0.706606, 1.29641, 36.4025, 0, 1, 1,
+      0, 0, 0, 14000, 3, 0, 1, 1.7027, 0.0698148, 0.00448448,
+      3.46648, 0.05 },
+    // DESK (EMI TG12345: BC109 silicon class A, transformer coupled)
+    { 0.905603, 0, 0, 0, 0, 0, 0.7, 0.8, 30, 1.5,
+      -0.129642, 1, 0.533905, 0.2, 0.522491, 2.66257, 25, 0, 1, 1,
+      0, 80, 0.8, 9000, 2.85, 0, 2, 2.94251, 0.235494, 0,
+      0, 0.0322175 },
+    // GERM (Neve 1057: B100 germanium input, class A output into the gapped LO1166)
+    { 0.603457, 0, 0, 0, 0, 0, 0.7, 1, 50, 1.117,
+      -0.147009, 1, 0.286019, 0.2, 0, 0, 30, 0, 1, 1,
+      0, 0, 0, 0, 0, 17700, 2, 2.6748, 0.954863, 0.00685856,
+      0, 0.0800821 },
+    // TRIODE (Culture Vulture T: EF86 in, 6AS6 triode-connected, 5963 out)
+    { 1.14373, 0, 0, 0, 0, 0, 0.7, 0, 30, 1,
+      -0.885383, 0.0340332, 1.86879, 0.120532, 0.885383, 4.41718, 98.6746, 0.000267773, 0.966903, 1,
+      20, 0, 0, 10000, 2, 0, 1, 0, 1, 0,
+      0, 0.05 },
+    // PENTODE (Culture Vulture P1: EF86 in, 6AS6 pentode, 5963 out)
+    { 0.665438, 0, 0, 0, 0, 0, 0.7, 0, 30, 1,
+      -0.360095, 0.114125, 1.05314, 0.12, 0.360095, 4.59544, 30, 0.22275, 0.493287, 1,
+      26.5, 0, 0, 0, 0, 0, 1, 2.34027, 0.948434, 0,
+      0, 0.05 },
 };
 
 // Loudness-matched Auto compensation (dB) per style, indexed by total drive gain
@@ -83,11 +90,11 @@ inline double kStyleTable[kNumStyles][P_COUNT] = {
 static constexpr int kAutoPoints = 17;
 static constexpr double kAutoStepDb = 4.0;
 inline double kAutoGainDb[kNumStyles][kAutoPoints] = {
-    { 2.47, 0.07, -1.44, -2.31, -2.79, -3.04, -3.17, -3.25, -3.29, -3.31, -3.32, -3.33, -3.34, -3.34, -3.34, -3.34, -3.34 },  // TAPE
-    { -0.74, -4.62, -8.24, -11.25, -13.47, -15.01, -16.03, -16.67, -17.06, -17.27, -17.40, -17.47, -17.50, -17.53, -17.54, -17.55, -17.55 },  // DESK
-    { 1.28, -2.00, -4.81, -7.06, -8.75, -9.94, -10.73, -11.27, -11.67, -12.05, -12.49, -13.08, -13.93, -15.15, -16.81, -18.97, -21.61 },  // GERM
-    { -0.50, -4.50, -8.47, -12.07, -14.64, -16.21, -17.11, -17.58, -17.81, -17.92, -17.96, -17.98, -17.99, -17.99, -17.99, -18.00, -18.00 },  // TRIODE
-    { 0.52, -2.85, -5.53, -7.32, -8.34, -8.87, -9.12, -9.22, -9.26, -9.27, -9.27, -9.27, -9.27, -9.26, -9.26, -9.26, -9.26 },  // PENTODE
+    { 1.09, -2.84, -6.60, -9.77, -12.03, -13.48, -14.37, -14.99, -15.50, -16.07, -16.82, -17.87, -19.36, -21.34, -23.83, -26.77, -30.05 },  // TAPE
+    { -0.71, -4.53, -7.95, -10.67, -12.67, -14.14, -15.26, -16.07, -16.65, -17.04, -17.29, -17.45, -17.55, -17.61, -17.64, -17.67, -17.68 },  // DESK
+    { 0.87, -2.78, -5.99, -8.55, -10.42, -11.70, -12.56, -13.16, -13.61, -13.99, -14.41, -14.96, -15.74, -16.85, -18.40, -20.44, -22.97 },  // GERM
+    { -0.42, -4.41, -8.31, -11.50, -13.56, -14.76, -15.41, -15.74, -15.89, -15.96, -15.98, -16.00, -16.00, -16.00, -16.00, -16.00, -16.00 },  // TRIODE
+    { 0.16, -3.69, -7.27, -10.19, -12.19, -13.35, -13.96, -14.25, -14.37, -14.42, -14.43, -14.43, -14.43, -14.43, -14.43, -14.43, -14.42 },  // PENTODE
 };
 
 } // namespace kiln
