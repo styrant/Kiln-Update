@@ -25,7 +25,10 @@ else()
     FetchContent_Declare(JUCE
         GIT_REPOSITORY https://github.com/juce-framework/JUCE.git
         GIT_TAG 9.0.7
-        GIT_SHALLOW TRUE)
+        GIT_SHALLOW TRUE
+        # adds HostProvidedContextMenu::addPluginItem ("Type value" in the DAW's right-click menu)
+        PATCH_COMMAND git apply --ignore-whitespace "${CMAKE_CURRENT_SOURCE_DIR}/packaging/juce-patches/host-menu-plugin-items.patch"
+        UPDATE_DISCONNECTED TRUE)
     FetchContent_MakeAvailable(JUCE)
 endif()
 
