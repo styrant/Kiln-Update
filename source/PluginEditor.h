@@ -19,7 +19,7 @@ private:
     vr::LookAndFeel lnf;
     juce::SharedResourcePointer<vr::BrandFonts> fonts;
     juce::TooltipWindow tooltips { this, 700 };
-    juce::Image grain;
+    juce::Image grain, plate;
 
     vr::Knob drive;                 // declared before the ripples, which follow its value
     vr::RippleField ripples;
@@ -30,6 +30,9 @@ private:
     vr::NeedleMeter meter;
     vr::CircuitSelector circuits;
     vr::OversamplingSelector oversampling;
+    vr::Knob character;
+    vr::UnitTag unitTag;
+    vr::ChoiceRow mains;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (KilnAudioProcessorEditor)
 };

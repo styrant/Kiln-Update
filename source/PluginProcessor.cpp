@@ -63,6 +63,14 @@ AudioProcessorValueTreeState::ParameterLayout KilnAudioProcessor::createLayout()
     layout.add (std::make_unique<AudioParameterChoice> (ParameterID { ids::oversampling, v }, "Oversampling",
         StringArray { "1x", "2x", "4x", "8x" }, 3));
 
+    layout.add (std::make_unique<AudioParameterFloat> (ParameterID { ids::character, v }, "Character",
+        NormalisableRange<float> (0.0f, 100.0f, 0.1f), 0.0f,
+        AudioParameterFloatAttributes().withLabel ("%").withStringFromValueFunction ([] (float x, int)
+        {
+            return x < 0.05f ? String ("Pristine") : String (roundToInt (x)) + "%";
+        })));
+    layout.add (std::make_unique<AudioParameterChoice> (ParameterID { ids::mains, v }, "Mains", StringArray { "60 Hz", "50 Hz" }, 0));
+
     return layout;
 }
 
@@ -84,6 +92,22 @@ KilnAudioProcessor::KilnAudioProcessor()
     pOutput = apvts.getRawParameterValue (ids::output);
     pAuto = apvts.getRawParameterValue (ids::autoGain);
     pOs = apvts.getRawParameterValue (ids::oversampling);
+    pChar = apvts.getRawParameterValue (ids::character);
+    pMains = apvts.getRawParameterValue (ids::mains);
+    setSerial ((uint32_t) Random::getSystemRandom().nextInt ({ 1, 10000 }));   // every new instance is its own unit
+}
+
+void KilnAudioProcessor::setSerial (uint32_t s)
+{
+    serial.store (jlimit<uint32_t> (1, 9999, s));
+    apvts.state.setProperty ("unit", (int) serial.load(), nullptr);
+}
+
+void KilnAudioProcessor::swapUnit()
+{
+    uint32_t s = serial.load();
+    while (s == serial.load()) s = (uint32_t) Random::getSystemRandom().nextInt ({ 1, 10000 });
+    setSerial (s);
 }
 
 bool KilnAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
@@ -108,6 +132,9 @@ kiln::Params KilnAudioProcessor::readParams() const
     p.mix = pMix->load() * 0.01;
     p.outputDb = pOutput->load();
     p.autoGain = pAuto->load() > 0.5f;
+    p.character = pChar->load() * 0.01;
+    p.mainsHz = pMains->load() > 0.5f ? 50.0 : 60.0;
+    p.serial = serial.load();
     return p;
 }
 
@@ -166,7 +193,12 @@ void KilnAudioProcessor::setStateInformation (const void* data, int sizeInBytes)
 {
     if (auto xml = getXmlFromBinary (data, sizeInBytes))
         if (xml->hasTagName (apvts.state.getType()))
+        {
+            const uint32_t mine = serial.load();
             apvts.replaceState (ValueTree::fromXml (*xml));
+            const int stored = apvts.state.getProperty ("unit", 0);
+            setSerial (stored > 0 ? (uint32_t) stored : mine);   // sessions from before CHARACTER keep this instance's unit
+        }
 }
 
 AudioProcessor* JUCE_CALLTYPE createPluginFilter()

@@ -44,24 +44,29 @@ def soft_range(v, lo, hi, scale):
 
 TARGETS = {
     0: dict(  # TAPE
-        free={"SENS": (0.5, 6), "EMPH_HZ": (800, 8000), "EMPH_DB": (0, 15), "BIAS": (0, 0.4),
-              "PP_DRIVE": (0.2, 3), "PP_HARD": (0, 1.2), "HARD": (0, 1.2)},
+        # 12SJ7 pentodes into a single-ended 6F6 with resistor feedback (no push-pull, no record EQ in the preamp path)
+        # LEAK here is the feedthrough of the feedback resistor: once the valve clips, the input still reaches the output.
+        free={"SENS": (0.1, 6), "BIAS": (-0.9, -0.05), "RAIL_POS": (0.02, 0.6), "RAIL_NEG": (0.3, 2.0),
+              "HARD": (0.05, 0.6), "IMAX": (1.2, 6), "IMAX_HARD": (0, 1.5), "NFB": (0, 20), "CLAMP_RATIO": (0.2, 12),
+              "CLAMP_TAU_MS": (5, 200), "LEAK": (0, 0.15), "XF_DRIVE": (0.5, 4)},
         loss=lambda m: ((m[10][1] - 35) / 1.5) ** 2 + ((m[7.5][1] - 35) / 2.0) ** 2
         + soft_range(m[5][0][2] - m[5][0][1], 6, 15, 2) + soft_range(m[0][1], 0, 1.0, 0.3)
         + soft_range(m[5][1], 20, 32, 4) + common(0, m, 0.5)),
     1: dict(  # DESK
-        free={"SENS": (0.1, 4), "BIAS": (-0.9, -0.05), "RAIL_POS": (0.02, 0.6), "RAIL_NEG": (0.3, 2.0),
-              "HARD": (0.12, 0.6), "CLAMP_RATIO": (0.2, 8), "IMAX": (1.2, 6), "IMAX_HARD": (0, 1.2)},
+        # BC109 class A: degenerated bipolar law, collector ceiling, coupling-cap clamp
+        free={"SENS": (0.1, 4), "BIAS": (-0.5, 0.5), "RAIL_NEG": (0.05, 2.0), "VT": (0.01, 0.2),
+              "CLAMP_VTH": (0.1, 1.5), "CLAMP_RATIO": (0, 8), "IMAX": (1.2, 6), "IMAX_HARD": (0, 1.2)},
         loss=lambda m: ((m[5][1] - 28) / 1.0) ** 2 + ((m[10][1] - 57) / 1.5) ** 2
         + soft_range(m[5][0][1] - m[5][0][2], 3, 12, 1.5) + soft_range(m[0][1], 0, 1.5, 0.3) + common(1, m, 0.5)),
     2: dict(  # GERM
-        free={"SENS": (0.3, 4), "BIAS": (0, 0.6), "RAIL_POS": (0.4, 2), "RAIL_NEG": (0.4, 2),
-              "HARD": (0, 1.6), "LEAK": (0, 0.03)},
+        # germanium class A into a gapped transformer: bipolar law, collector leakage, ceiling
+        free={"SENS": (0.1, 6), "BIAS": (-0.5, 0.5), "RAIL_NEG": (0.05, 2.0), "VT": (0.01, 0.2),
+              "IMAX": (1.2, 6), "IMAX_HARD": (0, 1.5), "LEAK": (0, 0.05)},
         loss=lambda m: ((m[10][1] - 41) / 2.0) ** 2 + ((m[5][0][2] - m[5][0][1] - 6.4) / 0.7) ** 2
         + soft_range(m[0][1], 0, 1.5, 0.3) + soft_range(m[5][1], 18, 32, 4) + common(2, m)),
     3: dict(  # TRIODE
         free={"SENS": (0.1, 4), "BIAS": (-0.9, -0.05), "RAIL_POS": (0.02, 0.6), "RAIL_NEG": (0.3, 2.0),
-              "HARD": (0.12, 0.6), "CLAMP_RATIO": (0.2, 8), "CLAMP_TAU_MS": (5, 150)},
+              "HARD": (0.12, 0.6), "CLAMP_RATIO": (0.2, 8), "CLAMP_TAU_MS": (5, 150), "PP_AMT": (0, 0.6), "PP_DRIVE": (0.2, 3)},
         loss=lambda m: ((m[10][1] - 61) / 1.5) ** 2 + ((m[5][0][1] - m[5][0][2] - 6.3) / 0.7) ** 2
         + soft_range(m[0][1], 0, 2.0, 0.3) + soft_range(m[5][1], 18, 34, 4) + common(3, m)),
     4: dict(  # PENTODE
@@ -83,7 +88,7 @@ def fit(s, iters=600, seed=0, restarts=3):
     def apply(z):
         z = np.clip(z, 0, 1)
         vals = {n: lo[i] + z[i] * (hi[i] - lo[i]) for i, n in enumerate(names)}
-        if K.get_style(s)["TYPE"] > 0.5 and "BIAS" in vals:
+        if 0.5 < K.get_style(s)["TYPE"] < 1.5 and "BIAS" in vals:
             vals["CLAMP_VTH"] = -vals["BIAS"]       # grid/base conduction starts at 0 V
         K.set_style(s, vals)
         return vals
@@ -127,9 +132,7 @@ def write_header(path="../source/dsp/KilnStyles.h"):
     src = open(path).read()
     start = src.index("inline double kStyleTable[kNumStyles][P_COUNT] = {")
     end = src.index("};", start) + 2
-    labels = ["TAPE (Ampex 350-style tube tape preamp)", "DESK (EMI TG-style transistor channel)",
-              "GERM (Neve 1057-style germanium channel)", "TRIODE (Culture Vulture triode-style)",
-              "PENTODE (Culture Vulture pentode-style)"]
+    labels = ['TAPE (Ampex 350: 12SJ7 pentodes into a single-ended 6F6 output, resistor feedback, transformers)', 'DESK (EMI TG12345: BC109 silicon class A, transformer coupled)', 'GERM (Neve 1057: B100 germanium input, class A output into the gapped LO1166)', 'TRIODE (Culture Vulture T: EF86 in, 6AS6 triode-connected, 5963 out)', 'PENTODE (Culture Vulture P1: EF86 in, 6AS6 pentode, 5963 out)']
     rows = []
     for s in range(5):
         st = K.get_style(s)

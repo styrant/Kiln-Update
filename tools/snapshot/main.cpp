@@ -24,6 +24,7 @@ int main (int argc, char** argv)
     set (ids::mix, 85.0f);
     set (ids::autoGain, 1.0f);
     set (ids::slam, slamOn ? 1.0f : 0.0f);
+    set (ids::character, 64.0f);
 
     proc.prepareToPlay (48000.0, 512);
     juce::AudioBuffer<float> buf (2, 512);

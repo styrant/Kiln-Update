@@ -19,6 +19,8 @@ inline constexpr const char* mix = "mix";
 inline constexpr const char* output = "output";
 inline constexpr const char* autoGain = "auto";
 inline constexpr const char* oversampling = "oversampling";
+inline constexpr const char* character = "character";
+inline constexpr const char* mains = "mains";
 }
 
 class KilnAudioProcessor : public juce::AudioProcessor
@@ -56,6 +58,10 @@ public:
 
     // UI feedback
     float getHeatDb() const { return heatDb.load (std::memory_order_relaxed); }
+
+    // Character: which physical unit this instance is. Saved with the session.
+    uint32_t getSerial() const { return serial.load(); }
+    void swapUnit();
     kiln::Params currentParams() const { return readParams(); }
 
 private:
@@ -80,6 +86,10 @@ private:
     std::atomic<float>* pOutput = nullptr;
     std::atomic<float>* pAuto = nullptr;
     std::atomic<float>* pOs = nullptr;
+    std::atomic<float>* pChar = nullptr;
+    std::atomic<float>* pMains = nullptr;
+    std::atomic<uint32_t> serial { 1 };
+    void setSerial (uint32_t);
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (KilnAudioProcessor)
 };

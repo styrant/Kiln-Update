@@ -1,8 +1,9 @@
-// Analog controls in the Velvet Ripple language: flat ink knobs on a printed scale,
-// square hairline switches, a Boldonse stamp for SLAM. No gradients, no glow.
+// Kiln's controls as hardware: bakelite knobs with brass caps on a screen-printed scale,
+// latching push buttons with jewel lamps, and a big lit SLAM button. See VRDepth.h.
 #pragma once
 
 #include "VRTheme.h"
+#include "VRDepth.h"
 
 namespace vr {
 
@@ -22,112 +23,77 @@ public:
     }
 
     juce::SharedResourcePointer<BrandFonts> fonts;
+    depth::KnobCache knobs;
 
     void drawRotarySlider (juce::Graphics& g, int x, int y, int w, int h, float pos,
                            float a0, float a1, juce::Slider& s) override
     {
         const bool big = s.getProperties().getWithDefault ("big", false);
-        const bool bipolar = s.getProperties().getWithDefault ("bipolar", false);
         auto b = juce::Rectangle<float> ((float) x, (float) y, (float) w, (float) h);
         const float R = juce::jmin (b.getWidth(), b.getHeight()) * 0.5f - (big ? 4.0f : 2.0f);
         const auto c = b.getCentre();
         const float ang = a0 + pos * (a1 - a0);
         auto polar = [&] (float rad, float a) { return juce::Point<float> (c.x + rad * std::sin (a), c.y - rad * std::cos (a)); };
 
-        // printed scale: ticks (and numerals on the big knob)
+        // the scale, screen-printed on the panel (in ink on the big knob's honey sun)
         const int nTicks = big ? 21 : 11;
         for (int i = 0; i < nTicks; ++i)
         {
             const float ta = a0 + (a1 - a0) * (float) i / (float) (nTicks - 1);
             const bool major = big ? (i % 2 == 0) : (i % 5 == 0);
-            const float r0 = R - (big ? 15.0f : 1.0f), r1 = r0 - (major ? (big ? 7.0f : 5.0f) : (big ? 4.0f : 3.0f));
-            // the big knob is printed in ink on the honey sun; small knobs in bone on the faceplate
-            g.setColour (big ? col::ink.withAlpha (major ? 0.85f : 0.5f) : col::hair (major ? 0.55f : 0.28f));
-            g.drawLine ({ polar (r0, ta), polar (r1, ta) }, major ? 1.3f : 1.0f);
+            const float r0 = R - (big ? 15.0f : 0.5f), r1 = r0 - (major ? (big ? 7.0f : 5.0f) : (big ? 4.0f : 3.0f));
+            const bool passed = ta <= ang + 0.001f;
+            g.setColour (big ? col::ink.withAlpha (major ? 0.85f : 0.5f)
+                             : (passed ? col::honey.withAlpha (major ? 0.95f : 0.75f) : col::hair (major ? 0.55f : 0.28f)));
+            g.drawLine ({ polar (r0, ta), polar (r1, ta) }, major ? 1.4f : 1.0f);
             if (big && major)
             {
                 g.setColour (col::ink.withAlpha (0.85f));
                 g.setFont (fonts->mono (10.0f));
-                const auto p = polar (R - 5.0f, ta);
-                g.drawText (juce::String (i / 2), juce::Rectangle<float> (18.0f, 12.0f).withCentre (p), juce::Justification::centred, false);
+                g.drawText (juce::String (i / 2), juce::Rectangle<float> (18.0f, 12.0f).withCentre (polar (R - 5.0f, ta)),
+                            juce::Justification::centred, false);
             }
         }
 
-        // value arc on the scale ring
-        const float arcR = R - (big ? 26.0f : 8.0f);
-        const float from = bipolar ? (a0 + a1) * 0.5f : a0;
-        {
-            juce::Path track;
-            track.addCentredArc (c.x, c.y, arcR, arcR, 0.0f, a0, a1, true);
-            g.setColour (big ? col::ink.withAlpha (0.22f) : col::hair (0.12f));
-            g.strokePath (track, juce::PathStrokeType (big ? 3.0f : 2.0f));
-        }
-        if (std::abs (ang - from) > 0.005f)
-        {
-            juce::Path arc;
-            arc.addCentredArc (c.x, c.y, arcR, arcR, 0.0f, juce::jmin (from, ang), juce::jmax (from, ang), true);
-            g.setColour (big ? col::oxblood : col::honey);
-            g.strokePath (arc, juce::PathStrokeType (big ? 3.5f : 2.0f, juce::PathStrokeType::curved, juce::PathStrokeType::butt));
-        }
+        const float knobR = big ? R - 30.0f : R - 9.0f;
+        knobs.draw (g, c, knobR, ang, big ? 1 : 0);
 
-        // knob body: flat ink disc with a knurled edge
-        const float bodyR = arcR - (big ? 10.0f : 6.0f);
-        auto body = juce::Rectangle<float> (bodyR * 2, bodyR * 2).withCentre (c);
-        g.setColour (col::ink);
-        g.fillEllipse (body.expanded (big ? 3.0f : 2.0f));
-        g.setColour (col::ink3);
-        g.fillEllipse (body);
-        g.setColour (col::ink);
-        const int knurls = big ? 60 : 32;
-        for (int i = 0; i < knurls; ++i)
-        {
-            const float ka = juce::MathConstants<float>::twoPi * (float) i / (float) knurls;
-            g.drawLine ({ polar (bodyR - 0.5f, ka), polar (bodyR - (big ? 6.0f : 3.5f), ka) }, 1.0f);
-        }
+        // the big knob's value, in a window let into the gap at the bottom of its scale
         if (big)
-        {
-            auto cap = body.reduced (bodyR * 0.24f);
-            g.setColour (col::ink2);
-            g.fillEllipse (cap);
-            g.setColour (col::hair (0.14f));
-            g.drawEllipse (cap, 1.0f);
-            g.setColour (col::bone.withAlpha (0.92f));
-            g.setFont (fonts->mono (13.0f));
-            g.drawText (s.getTextFromValue (s.getValue()), juce::Rectangle<float> (bodyR * 0.62f, 16.0f).withCentre (c),
-                        juce::Justification::centred, false);
-        }
-        g.setColour (col::hair (0.20f));
-        g.drawEllipse (body, 1.0f);
-
-        // pointer
-        g.setColour (col::bone);
-        g.drawLine ({ polar (bodyR * (big ? 0.30f : 0.22f), ang), polar (bodyR * 0.92f, ang) }, big ? 2.6f : 2.0f);
+            depth::readout (g, juce::Rectangle<float> (50.0f, 19.0f).withCentre ({ c.x, c.y + R - 12.0f }),
+                            s.getTextFromValue (s.getValue()), fonts->mono (12.5f));
     }
 
     void drawToggleButton (juce::Graphics& g, juce::ToggleButton& b, bool over, bool down) override
     {
-        auto r = b.getLocalBounds().toFloat().reduced (0.5f);
+        auto r = b.getLocalBounds().toFloat().reduced (2.0f, 1.0f).withTrimmedBottom (1.0f);
         const bool on = b.getToggleState();
         const bool stamp = b.getProperties().getWithDefault ("stamp", false);
         if (stamp)
         {
-            // a printed stamp: double hairline frame, Boldonse word
-            g.setColour (on ? col::oxblood : col::ink);
-            g.fillRect (r);
-            g.setColour (on ? col::bone.withAlpha (0.9f) : (over ? col::oxblood.brighter (0.4f) : col::hair (0.4f)));
-            g.drawRect (r, 1.0f);
-            g.drawRect (r.reduced (3.0f), 1.0f);
-            g.setColour (on ? col::bone : col::hair (down ? 0.8f : 0.6f));
-            g.setFont (fonts->stamp (r.getHeight() * 0.42f, 0.06f));
-            g.drawText (b.getButtonText(), r, juce::Justification::centred, false);
+            // SLAM: a big oxblood push button that lights from inside when it's in
+            const auto face = depth::key (g, r, on ? col::claret : col::oxblood.darker (0.15f), on || down, 7.0f, 5.0f);
+            if (on)
+            {
+                juce::ColourGradient glow (col::amber.withAlpha (0.45f), face.getCentreX(), face.getCentreY(),
+                                           col::amber.withAlpha (0.0f), face.getRight(), face.getCentreY(), true);
+                g.setGradientFill (glow);
+                g.fillRoundedRectangle (face, 5.0f);
+            }
+            g.setFont (fonts->stamp (face.getHeight() * 0.42f, 0.06f));
+            g.setColour (juce::Colours::black.withAlpha (0.45f));
+            g.drawText (b.getButtonText(), face.translated (0.0f, 1.0f), juce::Justification::centred, false);
+            g.setColour (on ? col::bone : col::bone.withAlpha (over ? 0.85f : 0.65f));
+            g.drawText (b.getButtonText(), face, juce::Justification::centred, false);
             return;
         }
-        if (on) { g.setColour (col::honey); g.fillRect (r); }
-        g.setColour (on ? col::honey : (over ? col::oxblood.brighter (0.5f) : col::hair (0.30f)));
-        g.drawRect (r, 1.0f);
-        g.setColour (on ? col::ink : col::hair (down ? 0.85f : 0.62f));
-        g.setFont (fonts->mono (10.5f, 0.10f));
-        g.drawText (b.getButtonText(), r, juce::Justification::centred, false);
+        // latching push button with a jewel lamp
+        const auto face = depth::key (g, r, depth::mat::bakelite.brighter (over ? 0.25f : 0.12f), on || down, 5.0f, 3.5f);
+        const float lr = juce::jmin (4.0f, face.getHeight() * 0.22f);
+        depth::lamp (g, { face.getX() + 10.0f, face.getCentreY() }, lr, col::honey, on ? 1.0f : 0.0f);
+        g.setFont (fonts->mono (10.0f, 0.12f));
+        g.setColour (on ? col::bone : col::hair (0.66f));
+        g.drawText (b.getButtonText(), face.withTrimmedLeft (16.0f), juce::Justification::centred, false);
     }
 
     void drawTooltip (juce::Graphics& g, const juce::String& text, int w, int h) override

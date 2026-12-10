@@ -35,7 +35,7 @@ P_COUNT = lib.kiln_param_count()
 PARAM_NAMES = ["SENS", "MAKEUP_DB", "EMPH_HZ", "EMPH_DB", "FOCUS_HZ", "FOCUS_DB", "FOCUS_Q", "XF_AMT", "XF_HZ",
                "XF_DRIVE", "BIAS", "RAIL_POS", "RAIL_NEG", "HARD", "CLAMP_VTH", "CLAMP_RATIO", "CLAMP_TAU_MS",
                "PP_AMT", "PP_DRIVE", "PP_HARD", "HP_HZ", "LS_HZ", "LS_DB", "HS_HZ", "HS_DB", "LP_HZ",
-               "TYPE", "IMAX", "IMAX_HARD", "LEAK"]
+               "TYPE", "IMAX", "IMAX_HARD", "LEAK", "NFB", "VT"]
 assert len(PARAM_NAMES) == P_COUNT, (len(PARAM_NAMES), P_COUNT)
 PIDX = {n: i for i, n in enumerate(PARAM_NAMES)}
 
